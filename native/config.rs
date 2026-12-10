@@ -49,12 +49,12 @@ pub fn data_dir() -> PathBuf {
     #[cfg(target_os = "windows")]
     {
         PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_else(|| ".".into()))
-            .join("Local Files")
+            .join("Local Files Gemini")
     }
     #[cfg(target_os = "macos")]
     {
         PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| ".".into()))
-            .join("Library/Application Support/Local Files")
+            .join("Library/Application Support/Local Files Gemini")
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
@@ -64,7 +64,7 @@ pub fn data_dir() -> PathBuf {
                 PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| ".".into()))
                     .join(".local/share")
             })
-            .join("local-files")
+            .join("local-files-gemini")
     }
 }
 pub fn default_path() -> PathBuf {
@@ -129,6 +129,10 @@ impl Config {
             .context("Не удалось сохранить настройки")?;
         Ok(())
     }
+    #[cfg_attr(
+        not(all(feature = "desktop", any(target_os = "macos", target_os = "windows"))),
+        allow(dead_code)
+    )]
     pub fn add(&mut self, path: &Path) -> Result<()> {
         let path = fs::canonicalize(path).context("Папка недоступна")?;
         anyhow::ensure!(path.is_dir(), "Выберите папку");
@@ -184,7 +188,10 @@ impl Config {
             name
         }
     }
-    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+    #[cfg_attr(
+        not(all(feature = "desktop", any(target_os = "macos", target_os = "windows"))),
+        allow(dead_code)
+    )]
     pub fn rename(&mut self, id: &str, nickname: &str) -> Result<()> {
         let nickname = nickname.trim();
         validate_nickname(nickname)?;

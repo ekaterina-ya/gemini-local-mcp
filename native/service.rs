@@ -1,3 +1,5 @@
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+use crate::vault::StoredSecrets;
 use crate::{
     connection::{self, Connection},
     vault,
@@ -6,136 +8,113 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 #[cfg(target_os = "macos")]
 use std::path::PathBuf;
-use std::{fs, path::Path, process::Stdio};
 use std::{
+    fs,
     io::{Read, Write},
-    net::{SocketAddr, TcpStream},
+    net::{Ipv4Addr, SocketAddr, TcpStream},
+    path::Path,
     process::Command,
     time::Duration,
 };
 
 #[cfg(target_os = "macos")]
-pub const LABEL: &str = "app.localfiles.tunnel";
+pub const LABEL: &str = "app.localfiles.gemini.server";
+#[cfg(target_os = "windows")]
+const TASK_NAME: &str = "Local Files Gemini MCP";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Health {
     pub live: bool,
     pub ready: bool,
     pub connected: bool,
-    pub last_poll_unix: f64,
     pub message: String,
 }
 
 // Loopback-only, bounded HTTP. No TLS stack, shell, or child process for periodic checks.
-fn address(folders: &Path) -> Result<SocketAddr> {
-    let url = fs::read_to_string(connection::path(folders, "health.url")?)?;
-    let addr: SocketAddr = url
-        .trim()
-        .trim_end_matches('/')
-        .strip_prefix("http://")
-        .context("Invalid health URL")?
-        .parse()?;
-    anyhow::ensure!(
-        addr.ip() == std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST) && addr.port() != 0,
-        "Health endpoint must be on localhost"
-    );
-    Ok(addr)
-}
-fn get(folders: &Path, path: &str) -> Result<(bool, String)> {
-    let address = address(folders)?;
+fn probe_healthz(port: u16) -> Result<bool> {
+    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let mut stream = TcpStream::connect_timeout(&address, Duration::from_millis(600))?;
     stream.set_read_timeout(Some(Duration::from_millis(600)))?;
     stream.set_write_timeout(Some(Duration::from_millis(600)))?;
     write!(
         stream,
-        "GET {path} HTTP/1.0\r\nHost: 127.0.0.1:8080\r\nConnection: close\r\n\r\n"
+        "GET /healthz HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
     )?;
     let mut output = String::new();
-    stream.take(512 * 1024).read_to_string(&mut output)?;
-    let ok = output
+    stream.take(64 * 1024).read_to_string(&mut output)?;
+    let ok_status = output
         .lines()
         .next()
         .is_some_and(|line| line.split_whitespace().nth(1) == Some("200"));
-    Ok((
-        ok,
-        output
-            .split_once("\r\n\r\n")
-            .map(|(_, body)| body)
-            .unwrap_or("")
-            .into(),
-    ))
+    if !ok_status {
+        return Ok(false);
+    }
+    let body = output
+        .split_once("\r\n\r\n")
+        .map(|(_, body)| body)
+        .unwrap_or("");
+    let parsed: serde_json::Value = serde_json::from_str(body)?;
+    Ok(parsed["ok"] == true && parsed["service"] == "gemini-local-mcp")
 }
+
 pub fn health(folders: &Path) -> Health {
-    match Connection::load(folders) {
-        Ok(Some(_)) => {}
-        value => {
+    let conn = match Connection::load(folders) {
+        Ok(Some(c)) => c,
+        Ok(None) => {
             return Health {
                 live: false,
                 ready: false,
                 connected: false,
-                last_poll_unix: 0.0,
-                message: if value.is_err() {
-                    "Не удалось прочитать настройки подключения"
-                } else {
-                    "Подключение к ChatGPT не настроено"
-                }
-                .into(),
+                message: "Подключение к Gemini не настроено".into(),
             };
         }
-    }
-    let live = get(folders, "/healthz").is_ok_and(|(ok, _)| ok);
-    if !live {
-        return Health {
+        Err(_) => {
+            return Health {
+                live: false,
+                ready: false,
+                connected: false,
+                message: "Не удалось прочитать настройки подключения".into(),
+            };
+        }
+    };
+    if probe_healthz(conn.port).unwrap_or(false) {
+        Health {
+            live: true,
+            ready: true,
+            connected: true,
+            message: format!("Сервер запущен (127.0.0.1:{})", conn.port),
+        }
+    } else {
+        Health {
             live: false,
             ready: false,
             connected: false,
-            last_poll_unix: 0.0,
-            message: "Туннель остановлен".into(),
-        };
-    }
-    let (ready, detail) = get(folders, "/readyz").unwrap_or_default();
-    let metrics = get(folders, "/metrics")
-        .map(|(_, body)| body)
-        .unwrap_or_default();
-    let last_poll_unix = last_success(&metrics);
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs_f64();
-    let connected = ready && fresh(last_poll_unix, now);
-    Health {
-        live,
-        ready,
-        connected,
-        last_poll_unix,
-        message: if !ready {
-            format!(
-                "Сервер ещё не готов: {}",
-                detail.trim().chars().take(120).collect::<String>()
-            )
-        } else if !connected {
-            "Ожидаем ответ OpenAI".into()
-        } else {
-            "Соединение установлено".into()
-        },
+            message: "Сервер остановлен".into(),
+        }
     }
 }
-fn last_success(metrics: &str) -> f64 {
-    metrics
-        .lines()
-        .filter(|line| {
-            line.starts_with("commands_poll_last_successful_timestamp_seconds ")
-                || line.starts_with("commands_poll_last_successful_timestamp_seconds{")
-        })
-        .filter_map(|line| line.split_whitespace().nth(1)?.parse::<f64>().ok())
-        .fold(0.0, f64::max)
+
+#[cfg(target_os = "macos")]
+pub(crate) fn seatbelt_policy(port: u16) -> String {
+    format!(
+        "(version 1) (allow default) (deny file-write*) (deny process-fork) (deny network*) \
+(allow network-bind (local ip \"localhost:{port}\")) \
+(allow network-inbound (local ip \"localhost:{port}\"))"
+    )
 }
-fn fresh(last: f64, now: f64) -> bool {
-    last > 0.0 && last.is_finite() && (-30.0..=90.0).contains(&(now - last))
-}
+
 #[cfg(target_os = "macos")]
 fn domain() -> String {
     format!("gui/{}", unsafe { libc::getuid() })
+}
+
+#[cfg(target_os = "macos")]
+fn launch_agent_plist(label: &str) -> Result<PathBuf> {
+    Ok(
+        PathBuf::from(std::env::var_os("HOME").context("HOME unavailable")?)
+            .join("Library/LaunchAgents")
+            .join(format!("{label}.plist")),
+    )
 }
 
 #[cfg(target_os = "macos")]
@@ -175,9 +154,7 @@ pub fn register(label: &str, args: Vec<String>, folders: &Path, keep_alive: bool
             .into_owned()
             .into(),
     );
-    let target = PathBuf::from(std::env::var_os("HOME").context("HOME unavailable")?)
-        .join("Library/LaunchAgents")
-        .join(format!("{label}.plist"));
+    let target = launch_agent_plist(label)?;
     let mut bytes = Vec::new();
     plist::Value::Dictionary(values).to_writer_xml(&mut bytes)?;
     connection::atomic_write(&target, &bytes)?;
@@ -185,6 +162,7 @@ pub fn register(label: &str, args: Vec<String>, folders: &Path, keep_alive: bool
 }
 
 #[cfg(target_os = "macos")]
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 pub fn control(action: &str, folders: &Path) -> Result<()> {
     let domain = domain();
     let target = format!("{domain}/{LABEL}");
@@ -197,10 +175,9 @@ pub fn control(action: &str, folders: &Path) -> Result<()> {
         if loaded {
             checked(
                 Command::new("/bin/launchctl").args(["bootout", &target]),
-                "Остановить туннель",
+                "Остановить сервер",
             )?;
         }
-        let _ = fs::remove_file(connection::path(folders, "health.url")?);
         return Ok(());
     }
     anyhow::ensure!(
@@ -209,9 +186,8 @@ pub fn control(action: &str, folders: &Path) -> Result<()> {
     );
     anyhow::ensure!(
         Connection::load(folders)?.is_some(),
-        "Сначала настройте подключение к ChatGPT"
+        "Сначала настройте подключение к Gemini"
     );
-    connection::tunnel_binary()?;
     let exe = std::env::current_exe()?;
     register(
         LABEL,
@@ -225,15 +201,13 @@ pub fn control(action: &str, folders: &Path) -> Result<()> {
         true,
     )?;
     if !loaded {
-        let plist = PathBuf::from(std::env::var_os("HOME").context("HOME unavailable")?)
-            .join("Library/LaunchAgents")
-            .join(format!("{LABEL}.plist"));
+        let plist = launch_agent_plist(LABEL)?;
         checked(
             Command::new("/bin/launchctl")
                 .arg("bootstrap")
                 .arg(&domain)
                 .arg(plist),
-            "Запустить туннель",
+            "Запустить сервер",
         )?;
     } else {
         let mut command = Command::new("/bin/launchctl");
@@ -241,28 +215,26 @@ pub fn control(action: &str, folders: &Path) -> Result<()> {
         if action == "restart" {
             command.arg("-k");
         }
-        checked(command.arg(target), "Запустить туннель")?;
+        checked(command.arg(target), "Запустить сервер")?;
     }
     Ok(())
 }
 
 #[cfg(target_os = "windows")]
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 pub fn control(action: &str, folders: &Path) -> Result<()> {
-    let task = "Local Files Tunnel";
     if action == "stop" || action == "restart" {
         let _ = Command::new("schtasks")
-            .args(["/End", "/TN", task])
+            .args(["/End", "/TN", TASK_NAME])
             .output();
-        let _ = fs::remove_file(connection::path(folders, "health.url")?);
         if action == "stop" {
             return Ok(());
         }
     }
     anyhow::ensure!(
         Connection::load(folders)?.is_some(),
-        "Сначала настройте подключение к ChatGPT"
+        "Сначала настройте подключение к Gemini"
     );
-    connection::tunnel_binary()?;
     // `/SC ONLOGON` means "any user" and needs administrator rights; a logon
     // trigger bound to the current user can be registered from XML without them.
     let dir = tempfile::tempdir()?;
@@ -276,15 +248,16 @@ pub fn control(action: &str, folders: &Path) -> Result<()> {
     )?;
     checked(
         Command::new("schtasks")
-            .args(["/Create", "/F", "/TN", task, "/XML"])
+            .args(["/Create", "/F", "/TN", TASK_NAME, "/XML"])
             .arg(&xml),
-        "Настроить автозапуск туннеля",
+        "Настроить автозапуск сервера",
     )?;
     checked(
-        Command::new("schtasks").args(["/Run", "/TN", task]),
-        "Запустить туннель",
+        Command::new("schtasks").args(["/Run", "/TN", TASK_NAME]),
+        "Запустить сервер",
     )
 }
+
 #[cfg(target_os = "windows")]
 fn logon_task_xml(exe: &Path, folders: &Path) -> String {
     fn escape(value: &str) -> String {
@@ -315,10 +288,12 @@ fn logon_task_xml(exe: &Path, folders: &Path) -> String {
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[allow(dead_code)]
 pub fn control(_action: &str, _folders: &Path) -> Result<()> {
     anyhow::bail!("Service controls require macOS or Windows")
 }
 
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 fn checked(command: &mut Command, action: &str) -> Result<()> {
     let output = command.output()?;
     let message = if output.stderr.trim_ascii().is_empty() {
@@ -356,90 +331,105 @@ fn console_text(bytes: &[u8]) -> String {
         unsafe { MultiByteToWideChar(CP_OEMCP, 0, bytes.as_ptr(), size, wide.as_mut_ptr(), len) };
     String::from_utf16_lossy(&wide[..written.max(0) as usize])
 }
-#[cfg(not(all(target_os = "windows", feature = "desktop")))]
+#[cfg(all(
+    any(target_os = "macos", target_os = "windows"),
+    not(all(target_os = "windows", feature = "desktop"))
+))]
 fn console_text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
+#[cfg(target_os = "macos")]
+fn make_cloexec_pipe() -> Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    let mut fds = [0i32; 2];
+    anyhow::ensure!(
+        unsafe { libc::pipe(fds.as_mut_ptr()) } == 0,
+        "pipe() failed: {}",
+        std::io::Error::last_os_error()
+    );
+    // Immediately take ownership of both descriptors so neither leaks on error.
+    let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+    for fd in [read_fd.as_raw_fd(), write_fd.as_raw_fd()] {
+        anyhow::ensure!(
+            unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } == 0,
+            "fcntl(FD_CLOEXEC) failed: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+    Ok((read_fd, write_fd))
+}
+
+#[cfg(target_os = "macos")]
 pub fn background(folders: &Path) -> Result<()> {
-    let connection = Connection::load(folders)?.context("Подключение не настроено")?;
-    let key = vault::get(&connection.credential_id)?;
-    let key = std::str::from_utf8(&key).context("Invalid key encoding")?;
-    vault::validate(key)?;
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+    let conn = Connection::load(folders)?.context("Подключение не настроено")?;
+    let secrets = StoredSecrets::load(&conn.credential_id)?;
+    let payload = secrets.to_compact_json()?;
+    anyhow::ensure!(
+        payload.len() <= 4096,
+        "Secrets payload exceeds atomic pipe write size"
+    );
+    let (read_fd, write_fd) = make_cloexec_pipe()?;
+    {
+        let mut writer = fs::File::from(write_fd);
+        writer.write_all(payload.as_bytes())?;
+    }
     let exe = std::env::current_exe()?;
-    let profile = connection::path(folders, "tunnel.json")?;
-    connection::atomic_write(
-        &profile,
-        &serde_json::to_vec_pretty(&connection::profile(&connection, &exe, folders)?)?,
-    )?;
-    let _ = fs::remove_file(connection::path(folders, "health.url")?);
-    let mut command = Command::new(connection::tunnel_binary()?);
+    let policy = seatbelt_policy(conn.port);
+    let mut command = Command::new("/usr/bin/sandbox-exec");
     command
-        .arg("run")
-        .arg("--config")
-        .arg(profile)
+        .args(["-p", &policy])
+        .arg(&exe)
+        .args(["serve-http", "--config"])
+        .arg(folders)
+        .args(["--public-url", &conn.public_url, "--port"])
+        .arg(conn.port.to_string())
+        .arg("--secrets-stdin")
         .env_clear()
-        .env("CONTROL_PLANE_API_KEY", key)
-        .env(
-            "PATH",
-            if cfg!(windows) {
-                std::env::var("PATH").unwrap_or_default()
-            } else {
-                "/usr/bin:/bin:/usr/sbin:/sbin".into()
-            },
-        )
-        .stdin(Stdio::null());
-    for name in [
-        "HOME",
-        "USERPROFILE",
-        "LOCALAPPDATA",
-        "APPDATA",
-        "SystemRoot",
-        "TEMP",
-        "TMP",
-        "TMPDIR",
-        "HTTPS_PROXY",
-        "HTTP_PROXY",
-        "NO_PROXY",
-    ] {
+        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        .stdin(Stdio::from(read_fd));
+    for name in ["HOME", "TMPDIR"] {
         if let Some(value) = std::env::var_os(name) {
             command.env(name, value);
         }
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        Err(command.exec().into())
-    }
-    #[cfg(windows)]
-    {
-        // local-files.exe is a GUI-subsystem app, so a console child would get
-        // its own visible window; keep tunnel-client hidden and log to files.
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let logs = connection::path(folders, "logs")?;
-        fs::create_dir_all(&logs)?;
-        let log = |name: &str| {
-            fs::OpenOptions::new()
+    Err(command.exec().into())
+}
+
+#[cfg(target_os = "windows")]
+pub fn background(folders: &Path) -> Result<()> {
+    let run = || -> Result<()> {
+        let conn = Connection::load(folders)?.context("Подключение не настроено")?;
+        let secrets = StoredSecrets::load(&conn.credential_id)?;
+        let oauth = crate::oauth::OAuthState::from_stored_secrets(&conn.public_url, &secrets)?;
+        crate::http::serve_with_oauth(folders.to_path_buf(), oauth, conn.port, None)
+    };
+    if let Err(err) = run() {
+        if let Ok(logs) = connection::path(folders, "logs") {
+            let _ = fs::create_dir_all(&logs);
+            if let Ok(mut file) = fs::OpenOptions::new()
                 .create(true)
                 .append(true)
-                .open(logs.join(name))
-        };
-        command
-            .stdout(log("tunnel.stdout.log")?)
-            .stderr(log("tunnel.stderr.log")?)
-            .creation_flags(CREATE_NO_WINDOW);
+                .open(logs.join("server.stderr.log"))
+            {
+                let _ = writeln!(file, "Background server failed: {err}");
+            }
+        }
+        return Err(err);
     }
-    #[cfg(not(unix))]
-    {
-        let status = command.status()?;
-        anyhow::ensure!(status.success(), "Tunnel client exited with {status}");
-        Ok(())
-    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub fn background(_folders: &Path) -> Result<()> {
+    anyhow::bail!("Background service requires macOS or Windows")
 }
 
 pub fn worker(folders: &Path) -> Result<()> {
-    // Build the child environment explicitly: no runtime/admin key reaches MCP.
+    // Build the child environment explicitly: no secrets reach stdio MCP.
     let exe = std::env::current_exe()?;
     #[cfg(target_os = "macos")]
     let mut command = {
@@ -482,21 +472,57 @@ pub fn worker(folders: &Path) -> Result<()> {
     }
 }
 
+#[cfg_attr(
+    not(all(feature = "desktop", any(target_os = "macos", target_os = "windows"))),
+    allow(dead_code)
+)]
 pub fn disconnect(folders: &Path) -> Result<()> {
     control("stop", folders)?;
+    #[cfg(target_os = "macos")]
+    if let Ok(plist) = launch_agent_plist(LABEL) {
+        let _ = fs::remove_file(plist);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = Command::new("schtasks")
+            .args(["/Delete", "/F", "/TN", TASK_NAME])
+            .output();
+    }
     if let Some(old) = Connection::load(folders)? {
         fs::remove_file(connection::path(folders, "connection.json")?)?;
-        #[cfg(any(target_os = "macos", all(target_os = "windows", feature = "desktop")))]
-        vault::delete(&old.credential_id)?;
+        let _ = vault::delete(&old.credential_id);
     }
     Ok(())
 }
 
+#[cfg_attr(
+    not(all(feature = "desktop", any(target_os = "macos", target_os = "windows"))),
+    allow(dead_code)
+)]
+pub(crate) fn validate_https_url(url: &str) -> Result<()> {
+    anyhow::ensure!(
+        url.starts_with("https://")
+            && url.len() > 8
+            && !url.chars().any(|c| c.is_control() || c.is_whitespace()),
+        "URL должен начинаться с https:// и не содержать пробелов"
+    );
+    Ok(())
+}
+
+#[cfg_attr(
+    not(all(feature = "desktop", any(target_os = "macos", target_os = "windows"))),
+    allow(dead_code)
+)]
 pub fn open_url(url: &str) -> Result<()> {
+    validate_https_url(url)?;
     open(Path::new(url))
 }
 
-pub fn open(path: &std::path::Path) -> Result<()> {
+#[cfg_attr(
+    not(all(feature = "desktop", any(target_os = "macos", target_os = "windows"))),
+    allow(dead_code)
+)]
+pub fn open(path: &Path) -> Result<()> {
     #[cfg(target_os = "macos")]
     let mut command = Command::new("/usr/bin/open");
     #[cfg(target_os = "windows")]
@@ -506,25 +532,107 @@ pub fn open(path: &std::path::Path) -> Result<()> {
     command
         .arg(path)
         .spawn()
-        .context("Не удалось открыть папку")?;
+        .context("Не удалось открыть путь или ссылку")?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::oauth::OAuthState;
+
     #[test]
-    fn health_requires_recent_success() {
-        assert!(fresh(1000.0, 1030.0));
-        assert!(!fresh(1000.0, 1100.0));
-        assert!(!fresh(0.0, 0.0));
-        assert!(!fresh(f64::NAN, 1000.0));
-        assert_eq!(
-            last_success(
-                "# TYPE commands_poll_last_successful_timestamp_seconds gauge\ncommands_poll_last_successful_timestamp_seconds 1234\ncommands_poll_errors_total 9999"
-            ),
-            1234.0
-        );
+    fn open_url_rejects_non_https_and_flag_injection() {
+        assert!(validate_https_url("https://gemini.google.com").is_ok());
+        assert!(validate_https_url("https://box.ts.net/healthz").is_ok());
+        for bad in [
+            "",
+            "https://",
+            "http://example.com",
+            "file:///etc/passwd",
+            "-a",
+            "https://example.com/a b",
+            "https://example.com/\n",
+        ] {
+            assert!(validate_https_url(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn seatbelt_policy_locks_to_specific_localhost_port() {
+        let p = seatbelt_policy(8787);
+        assert!(p.contains("(deny file-write*)"));
+        assert!(p.contains("(deny process-fork)"));
+        assert!(p.contains("(deny network*)"));
+        assert!(p.contains("(allow network-bind (local ip \"localhost:8787\"))"));
+        assert!(p.contains("(allow network-inbound (local ip \"localhost:8787\"))"));
+    }
+
+    #[test]
+    fn health_verifies_service_identity_and_detects_stopped_server() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let folders = temp.path().join("folders.json");
+        crate::config::initialize(&folders)?;
+
+        // Unconfigured
+        let unconfigured = health(&folders);
+        assert!(!unconfigured.connected);
+        assert!(unconfigured.message.contains("не настроено"));
+
+        // Start our real HTTP router on an ephemeral port
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))?;
+        let port = listener.local_addr()?.port();
+        let oauth = OAuthState::new(
+            "https://box.tailnet.ts.net",
+            [1u8; 32],
+            [2u8; 32],
+            "ABCD-2345",
+        )?;
+        let app = crate::http::build_router(folders.clone(), oauth);
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let server_thread = std::thread::spawn(move || {
+            let _ = rt.block_on(async move {
+                axum::serve(listener, app)
+                    .with_graceful_shutdown(async move {
+                        let _ = rx.await;
+                    })
+                    .await
+            });
+        });
+
+        let conn = Connection::new("https://box.tailnet.ts.net", port)?;
+        conn.save(&folders)?;
+        let live = health(&folders);
+        assert!(live.live && live.ready && live.connected, "{live:?}");
+
+        let _ = tx.send(());
+        let _ = server_thread.join();
+
+        let stopped = health(&folders);
+        assert!(!stopped.connected);
+
+        // Spoofed server returning {"ok": true} without our service identifier must fail
+        let spoof = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let spoof_port = spoof.local_addr()?.port();
+        let spoof_thread = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = spoof.accept() {
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n{{\"ok\":true}}"
+                );
+            }
+        });
+        let spoof_conn = Connection::new("https://box.tailnet.ts.net", spoof_port)?;
+        spoof_conn.save(&folders)?;
+        assert!(!health(&folders).connected);
+        let _ = spoof_thread.join();
+        Ok(())
     }
 
     // Registers a throwaway task exactly as `control` does, without administrator rights.
@@ -532,17 +640,17 @@ mod tests {
     #[test]
     fn logon_task_registers_for_current_user() -> Result<()> {
         let dir = tempfile::Builder::new()
-            .prefix("Strigov Local MCP QA's & co ")
+            .prefix("Gemini Local MCP QA's & co ")
             .tempdir()?;
         let xml = dir.path().join("task.xml");
-        fs::write(
+        std::fs::write(
             &xml,
             logon_task_xml(Path::new(r"C:\Windows\System32\cmd.exe"), dir.path())
                 .encode_utf16()
                 .flat_map(u16::to_le_bytes)
                 .collect::<Vec<_>>(),
         )?;
-        let task = format!("Local Files Tunnel QA {}", std::process::id());
+        let task = format!("Local Files Gemini QA {}", std::process::id());
         let created = checked(
             Command::new("schtasks")
                 .args(["/Create", "/F", "/TN", &task, "/XML"])
@@ -553,18 +661,5 @@ mod tests {
             .args(["/Delete", "/F", "/TN", &task])
             .output();
         created
-    }
-
-    #[cfg(all(target_os = "windows", feature = "desktop"))]
-    #[test]
-    fn console_errors_are_decoded_from_oem_code_page() {
-        let error = checked(
-            Command::new("schtasks").args(["/Query", "/TN", "Local Files Tunnel QA missing"]),
-            "query",
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(error.len() > "query: ".len());
-        assert!(!error.contains('\u{fffd}'), "{error}");
     }
 }

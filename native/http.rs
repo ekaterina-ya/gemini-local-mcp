@@ -45,14 +45,21 @@ pub(crate) fn build_router(config: PathBuf, oauth: Arc<OAuthState>) -> Router {
             ));
 
     Router::new()
-        .route("/healthz", get(|| async { Json(json!({ "ok": true })) }))
+        .route(
+            "/healthz",
+            get(|| async { Json(json!({ "ok": true, "service": "gemini-local-mcp" })) }),
+        )
         .merge(oauth::router(oauth))
         .merge(protected_mcp)
 }
 
-pub fn serve(config: PathBuf, public_url: String, port: u16) -> Result<()> {
+pub(crate) fn serve_with_oauth(
+    config: PathBuf,
+    oauth: Arc<OAuthState>,
+    port: u16,
+    generated_passcode: Option<String>,
+) -> Result<()> {
     Config::load(&config)?;
-    let (oauth, generated_passcode) = OAuthState::from_env(&public_url)?;
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -70,6 +77,15 @@ pub fn serve(config: PathBuf, public_url: String, port: u16) -> Result<()> {
                 .await?;
             anyhow::Ok(())
         })
+}
+
+pub fn serve(config: PathBuf, public_url: String, port: u16, secrets_stdin: bool) -> Result<()> {
+    let (oauth, generated_passcode) = if secrets_stdin {
+        (OAuthState::from_stdin(&public_url)?, None)
+    } else {
+        OAuthState::from_env(&public_url)?
+    };
+    serve_with_oauth(config, oauth, port, generated_passcode)
 }
 
 async fn shutdown_signal() {
@@ -189,7 +205,7 @@ mod tests {
 
         let public_url = "https://my-mac.tailnet.ts.net";
         let public_host = "my-mac.tailnet.ts.net";
-        let oauth = OAuthState::new(public_url, [0x55u8; 32], "ABCD-2345").unwrap();
+        let oauth = OAuthState::new(public_url, [0x54u8; 32], [0x55u8; 32], "ABCD-2345").unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let app = build_router(config_path, oauth);
@@ -200,7 +216,9 @@ mod tests {
         // 1. Health check
         let (status, _, body) = http_raw(addr, "GET", "/healthz", "127.0.0.1", &[], "").await;
         assert_eq!(status, 200);
-        assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["ok"], true);
+        let health: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(health["ok"], true);
+        assert_eq!(health["service"], "gemini-local-mcp");
 
         // 2. All methods on /mcp without token -> 401 with WWW-Authenticate
         for method in ["POST", "GET", "DELETE"] {
@@ -496,7 +514,7 @@ mod tests {
         let init_resp: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(
             init_resp["result"]["serverInfo"]["name"],
-            "strigov-local-mcp"
+            "gemini-local-mcp"
         );
 
         let read_req = json!({

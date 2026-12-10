@@ -33,8 +33,13 @@ fn main() -> anyhow::Result<()> {
     match args.first().map(String::as_str).unwrap_or("tray") {
         "serve" => mcp::serve(config_path),
         "serve-http" => {
-            let (cfg, public_url, port) = parse_serve_http_args(&args[1..])?;
-            http::serve(cfg.unwrap_or_else(config::default_path), public_url, port)
+            let (cfg, public_url, port, secrets_stdin) = parse_serve_http_args(&args[1..])?;
+            http::serve(
+                cfg.unwrap_or_else(config::default_path),
+                public_url,
+                port,
+                secrets_stdin,
+            )
         }
         "worker" => service::worker(&config_path),
         "background" => service::background(&config_path),
@@ -69,12 +74,12 @@ fn main() -> anyhow::Result<()> {
             }
         }
         "--version" | "version" => {
-            println!("Strigov Local MCP {}", env!("CARGO_PKG_VERSION"));
+            println!("Gemini Local MCP {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
         _ => {
             println!(
-                "Strigov Local MCP: tray | serve | serve-http --public-url HTTPS_URL [--port PORT] | init | check | status [--config PATH]"
+                "Gemini Local MCP: tray | serve | serve-http --public-url HTTPS_URL [--port PORT] [--secrets-stdin] | init | check | status [--config PATH]"
             );
             Ok(())
         }
@@ -83,13 +88,19 @@ fn main() -> anyhow::Result<()> {
 
 fn parse_serve_http_args(
     args: &[String],
-) -> anyhow::Result<(Option<std::path::PathBuf>, String, u16)> {
+) -> anyhow::Result<(Option<std::path::PathBuf>, String, u16, bool)> {
     let mut config_path = None;
     let mut public_url = None;
     let mut port = http::DEFAULT_PORT;
+    let mut secrets_stdin = false;
     let mut i = 0;
     while i < args.len() {
         let flag = args[i].as_str();
+        if flag == "--secrets-stdin" {
+            secrets_stdin = true;
+            i += 1;
+            continue;
+        }
         if !matches!(flag, "--config" | "--public-url" | "--port") {
             anyhow::bail!("Unknown flag for serve-http: {flag}");
         }
@@ -112,7 +123,7 @@ fn parse_serve_http_args(
     let public_url = public_url.ok_or_else(|| {
         anyhow::anyhow!("serve-http requires --public-url https://<your-tunnel-host>")
     })?;
-    Ok((config_path, public_url, port))
+    Ok((config_path, public_url, port, secrets_stdin))
 }
 
 #[cfg(test)]
@@ -122,13 +133,15 @@ mod tests {
     #[test]
     fn parse_serve_http_args_validates_flags() {
         let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
-        let (cfg, url, port) =
+        let (cfg, url, port, stdin) =
             parse_serve_http_args(&s(&["--public-url", "https://box.ts.net"])).unwrap();
         assert!(cfg.is_none());
         assert_eq!(url, "https://box.ts.net");
         assert_eq!(port, http::DEFAULT_PORT);
+        assert!(!stdin);
 
-        let (cfg, url, port) = parse_serve_http_args(&s(&[
+        let (cfg, url, port, stdin) = parse_serve_http_args(&s(&[
+            "--secrets-stdin",
             "--config",
             "/tmp/f.json",
             "--public-url",
@@ -140,6 +153,15 @@ mod tests {
         assert_eq!(cfg.unwrap(), std::path::PathBuf::from("/tmp/f.json"));
         assert_eq!(url, "https://box.ts.net");
         assert_eq!(port, 9000);
+        assert!(stdin);
+
+        let (_, _, _, stdin) = parse_serve_http_args(&s(&[
+            "--public-url",
+            "https://box.ts.net",
+            "--secrets-stdin",
+        ]))
+        .unwrap();
+        assert!(stdin);
 
         for bad in [
             s(&[]),

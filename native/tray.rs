@@ -1,8 +1,9 @@
 use crate::{
     config::{self, Config},
     connection::{self, Connection},
+    http,
     service::{self, Health},
-    vault,
+    vault::StoredSecrets,
 };
 use anyhow::{Context, Result};
 use fs4::FileExt;
@@ -35,13 +36,15 @@ fn icon(disconnected: bool) -> Result<Icon> {
         tray_art::SIZE,
     )?)
 }
+
 fn alert(message: &str) {
     rfd::MessageDialog::new()
-        .set_title("Strigov Local MCP")
+        .set_title("Gemini Local MCP")
         .set_description(message)
         .set_level(rfd::MessageLevel::Error)
         .show();
 }
+
 struct Ui {
     tray: TrayIcon,
     icons: [Icon; 2],
@@ -51,12 +54,13 @@ struct Ui {
     folder_status: MenuItem,
     actions: HashMap<String, (String, String)>,
 }
+
 impl Ui {
     fn new(path: &std::path::Path) -> Result<Self> {
         let icons = [icon(true)?, icon(false)?];
         let builder = TrayIconBuilder::new()
             .with_icon(icons[0].clone())
-            .with_tooltip("Strigov Local MCP — проверка соединения");
+            .with_tooltip("Gemini Local MCP — проверка состояния");
         #[cfg(target_os = "macos")]
         let builder = builder.with_icon_as_template(true);
         let tray = builder.build()?;
@@ -64,7 +68,7 @@ impl Ui {
             tray,
             icons,
             connected: false,
-            status: MenuItem::new("Проверка соединения…", false, None),
+            status: MenuItem::new("Проверка состояния…", false, None),
             detail: MenuItem::new("", false, None),
             folder_status: MenuItem::new("", false, None),
             actions: HashMap::new(),
@@ -72,8 +76,11 @@ impl Ui {
         ui.rebuild(path)?;
         Ok(ui)
     }
+
     fn rebuild(&mut self, path: &std::path::Path) -> Result<()> {
         let config = Config::load(path)?;
+        let conn = Connection::load(path)?;
+        let configured = conn.is_some();
         let menu = Menu::new();
         menu.append_items(&[
             &self.status,
@@ -88,18 +95,26 @@ impl Ui {
         ] {
             menu.append(&MenuItem::with_id(id, label, true, None))?;
         }
-        let connection_menu = Submenu::new("Подключение ChatGPT", true);
-        if let Some(c) = Connection::load(path)? {
-            connection_menu.append(&MenuItem::new(c.tunnel_id, false, None))?;
+        let connection_menu = Submenu::new("Подключение Gemini", true);
+        if let Some(c) = &conn {
+            connection_menu.append(&MenuItem::new(format!("MCP: {}", c.mcp_url()), false, None))?;
+            connection_menu.append(&MenuItem::new(
+                format!("Порт: 127.0.0.1:{}", c.port),
+                false,
+                None,
+            ))?;
+            connection_menu.append(&PredefinedMenuItem::separator())?;
         }
-        for (id, title) in [
-            ("setup", "Настроить или сменить подключение…"),
-            ("tunnels", "Создать туннель в OpenAI Platform…"),
-            ("keys", "Получить runtime API key…"),
-            ("chatgpt", "Подключить в ChatGPT…"),
-            ("disconnect", "Отключить аккаунт…"),
+        for (id, title, enabled) in [
+            ("setup", "Настроить URL и порт…", true),
+            ("passcode", "Показать код доступа…", configured),
+            ("rotate", "Сбросить сессии и сменить код…", configured),
+            ("check_public", "Проверить /healthz в браузере…", configured),
+            ("gemini", "Открыть Gemini…", true),
+            ("tunnel_guide", "Инструкция по туннелю (Tailscale)…", true),
+            ("disconnect", "Отключить подключение…", configured),
         ] {
-            connection_menu.append(&MenuItem::with_id(id, title, true, None))?;
+            connection_menu.append(&MenuItem::with_id(id, title, enabled, None))?;
         }
         menu.append(&connection_menu)?;
         let folders = Submenu::new("Подключённые папки", true);
@@ -144,14 +159,14 @@ impl Ui {
         menu.append(&MenuItem::with_id("logs", "Открыть журнал", true, None))?;
         menu.append(&MenuItem::with_id(
             "about",
-            "О Strigov Local MCP…",
+            "О Gemini Local MCP…",
             true,
             None,
         ))?;
         menu.append(&PredefinedMenuItem::separator())?;
         menu.append(&MenuItem::with_id(
             "quit",
-            "Закрыть значок (туннель продолжит работу)",
+            "Закрыть значок (сервер продолжит работу)",
             true,
             None,
         ))?;
@@ -163,15 +178,16 @@ impl Ui {
         ));
         Ok(())
     }
+
     fn health(&mut self, health: &Health, path: &std::path::Path) {
         let label = if health.connected {
             "Работает"
         } else if !health.live {
             "Отключён"
         } else {
-            "Подключение…"
+            "Запуск…"
         };
-        self.status.set_text(format!("Strigov Local MCP · {label}"));
+        self.status.set_text(format!("Gemini Local MCP · {label}"));
         self.detail.set_text(&health.message);
         if self.connected != health.connected {
             let icon = Some(self.icons[usize::from(health.connected)].clone());
@@ -185,7 +201,7 @@ impl Ui {
         }
         let _ = self
             .tray
-            .set_tooltip(Some(format!("Strigov Local MCP · {label}")));
+            .set_tooltip(Some(format!("Gemini Local MCP · {label}")));
         if let Ok(c) = Config::load(path) {
             self.folder_status.set_text(format!(
                 "Папок: {} · найдены: {}",
@@ -194,30 +210,53 @@ impl Ui {
             ));
         }
     }
+
     fn configure(&mut self, path: &std::path::Path) -> Result<()> {
-        connection::tunnel_binary()?;
-        let old = Connection::load(path)?;
-        let initial = old.as_ref().map(|c| c.tunnel_id.as_str()).unwrap_or("");
-        let Some(id) = nickname_dialog::text(
-            "Подключение к ChatGPT",
-            "Вставьте ID собственного туннеля из OpenAI Platform. Ссылки для создания туннеля и получения ключа находятся в меню «Подключение ChatGPT».",
-            initial,
+        let old = Connection::load(path).ok().flatten();
+        let initial_url = old.as_ref().map(|c| c.public_url.as_str()).unwrap_or("");
+        let Some(url) = nickname_dialog::text(
+            "Подключение к Gemini",
+            "Введите публичный HTTPS URL вашего туннеля (например, https://my-mac.tailnet.ts.net). Без /mcp в конце.",
+            initial_url,
             false,
         )?
         else {
             return Ok(());
         };
-        let next = Connection::new(&id)?;
-        let Some(key) = nickname_dialog::text(
-            "Runtime API key",
-            "Ключ должен иметь право использовать выбранный туннель. Он будет сохранён только на этом компьютере в системном хранилище секретов.",
-            "",
-            true,
+        let initial_port = old
+            .as_ref()
+            .map(|c| c.port.to_string())
+            .unwrap_or_else(|| http::DEFAULT_PORT.to_string());
+        let Some(port_raw) = nickname_dialog::text(
+            "Локальный порт",
+            "Порт на 127.0.0.1, на который проксирует ваш туннель (например, tailscale funnel 8787).",
+            &initial_port,
+            false,
         )?
         else {
             return Ok(());
         };
-        vault::validate(&key)?;
+        let port: u16 = port_raw
+            .trim()
+            .parse()
+            .context("Укажите номер порта от 1 до 65535")?;
+
+        let existing_secrets = old
+            .as_ref()
+            .and_then(|c| StoredSecrets::load(&c.credential_id).ok().map(|s| (c, s)));
+        let (next, secrets, is_new_secret) = match existing_secrets {
+            Some((prev, secrets)) => (
+                Connection::with_credential_id(&url, port, prev.credential_id.clone())?,
+                secrets,
+                false,
+            ),
+            None => (
+                Connection::new(&url, port)?,
+                StoredSecrets::generate()?,
+                true,
+            ),
+        };
+
         let folders = Config::load(path)?;
         let names = folders
             .roots
@@ -226,16 +265,18 @@ impl Ui {
             .collect::<Vec<_>>()
             .join(", ");
         let description = format!(
-            "Туннель: {}\n\nДоступ только для чтения к папкам: {}.\n\nПроверьте, что туннель привязан к нужному аккаунту или workspace. Создайте подключение к нему в ChatGPT после запуска.",
-            next.tunnel_id,
+            "MCP URL: {}\nЛокальный порт: 127.0.0.1:{}\n\nДоступ только для чтения к папкам: {}.\n\nУбедитесь, что ваш туннель проксирует этот HTTPS URL на 127.0.0.1:{}.",
+            next.mcp_url(),
+            next.port,
             if names.is_empty() {
                 "пока ни одной"
             } else {
                 &names
-            }
+            },
+            next.port
         );
         if rfd::MessageDialog::new()
-            .set_title("Подключить выбранные папки?")
+            .set_title("Сохранить и запустить сервер?")
             .set_description(description)
             .set_buttons(rfd::MessageButtons::OkCancel)
             .show()
@@ -243,28 +284,90 @@ impl Ui {
         {
             return Ok(());
         }
-        vault::set(&next.credential_id, key.trim())?;
-        let outcome = (|| -> Result<()> {
+
+        if is_new_secret {
+            secrets.save(&next.credential_id)?;
+        }
+        // Roll back the new vault entry only if saving connection.json did not commit.
+        let persisted = (|| -> Result<()> {
             service::control("stop", path)?;
             next.save(path)?;
             Ok(())
         })();
-        if let Err(error) = outcome {
-            let _ = vault::delete(&next.credential_id);
+        if let Err(error) = persisted {
+            if is_new_secret {
+                let _ = crate::vault::delete(&next.credential_id);
+            }
             return Err(error);
         }
-        if let Some(old) = old {
-            let _ = vault::delete(&old.credential_id);
+        if is_new_secret
+            && let Some(old) = old
+            && old.credential_id != next.credential_id
+        {
+            let _ = crate::vault::delete(&old.credential_id);
         }
         self.rebuild(path)?;
-        self.health(&service::health(path), path);
         service::control("start", path)?;
+        self.health(&service::health(path), path);
+        rfd::MessageDialog::new()
+            .set_title("Сервер запущен")
+            .set_description(format!(
+                "В gemini.google.com → Settings → Connected Apps → Custom apps → Add a custom app вставьте:\n\nMCP URL: {}\nКод доступа: {}\n\nКод сохранён в системном хранилище; его всегда можно посмотреть в меню «Подключение Gemini».",
+                next.mcp_url(),
+                secrets.passcode
+            ))
+            .show();
         Ok(())
     }
+
+    fn show_passcode(&self, path: &std::path::Path) -> Result<()> {
+        let conn = Connection::load(path)?.context("Сначала настройте подключение к Gemini")?;
+        let secrets = StoredSecrets::load(&conn.credential_id)?;
+        rfd::MessageDialog::new()
+            .set_title("Данные для подключения Gemini")
+            .set_description(format!(
+                "MCP URL: {}\nЛокальный порт: 127.0.0.1:{}\nКод доступа: {}",
+                conn.mcp_url(),
+                conn.port,
+                secrets.passcode
+            ))
+            .show();
+        Ok(())
+    }
+
+    fn rotate_sessions(&mut self, path: &std::path::Path) -> Result<()> {
+        let conn = Connection::load(path)?.context("Сначала настройте подключение к Gemini")?;
+        if rfd::MessageDialog::new()
+            .set_title("Сбросить сессии и сменить код?")
+            .set_description("Все ранее выданные токены доступа будут мгновенно отозваны, и появится новый код доступа. В Gemini достаточно будет нажать «Переподключить» и ввести новый код.")
+            .set_buttons(rfd::MessageButtons::OkCancel)
+            .show()
+            != rfd::MessageDialogResult::Ok
+        {
+            return Ok(());
+        }
+        let current = StoredSecrets::load(&conn.credential_id)?;
+        let rotated = current.rotate_sessions()?;
+        // Fail-closed order: stop active server before saving new secrets and restarting.
+        service::control("stop", path)?;
+        rotated.save(&conn.credential_id)?;
+        service::control("start", path)?;
+        self.health(&service::health(path), path);
+        rfd::MessageDialog::new()
+            .set_title("Сессии сброшены")
+            .set_description(format!(
+                "Старые токены отозваны.\n\nНовый код доступа: {}",
+                rotated.passcode
+            ))
+            .show();
+        Ok(())
+    }
+
     fn menu(&mut self, id: &str, path: &std::path::Path) -> Result<()> {
         if id == "about" {
-            rfd::MessageDialog::new().set_title(concat!("Strigov Local MCP ", env!("CARGO_PKG_VERSION")))
-                .set_description("Файлы для ChatGPT\n\nТолько чтение выбранных вами папок.\n\nСерверная стойка: соединение работает.\nПеречёркнутая стойка: соединение не подтверждено.\nПодробности — в строках состояния меню.\n\nmacOS может отдельно запросить разрешение на чтение папки.\nЗакрытие значка не останавливает фоновую службу.")
+            rfd::MessageDialog::new()
+                .set_title(concat!("Gemini Local MCP ", env!("CARGO_PKG_VERSION")))
+                .set_description("Файлы для веб-чата Gemini (форк Strigov Local MCP, MIT)\n\nТолько чтение выбранных вами папок через MCP Streamable HTTP + OAuth 2.1.\n\nСерверная стойка: локальный сервер работает.\nПеречёркнутая стойка: сервер остановлен или не настроен.\n\nЗакрытие значка не останавливает фоновую службу.")
                 .show();
             return Ok(());
         }
@@ -275,14 +378,26 @@ impl Ui {
         }
         match id {
             "setup" => return self.configure(path),
-            "tunnels" => return service::open_url(connection::TUNNEL_SETTINGS),
-            "keys" => return service::open_url(connection::KEY_SETTINGS),
-            "chatgpt" => return service::open_url(connection::CHATGPT_SETTINGS),
+            "passcode" => return self.show_passcode(path),
+            "rotate" => return self.rotate_sessions(path),
+            "check_public" => {
+                let conn =
+                    Connection::load(path)?.context("Сначала настройте подключение к Gemini")?;
+                return service::open_url(&conn.health_url());
+            }
+            "gemini" => return service::open_url(connection::GEMINI_SETTINGS),
+            "tunnel_guide" => return service::open_url(connection::TUNNEL_GUIDE),
             "disconnect" => {
-                if rfd::MessageDialog::new().set_title("Отключить аккаунт?")
-                    .set_description("Туннель будет остановлен, ключ этого подключения удалён из системного хранилища. Список папок сохранится.")
-                    .set_buttons(rfd::MessageButtons::OkCancel).show() == rfd::MessageDialogResult::Ok {
-                    service::disconnect(path)?; self.rebuild(path)?;
+                if rfd::MessageDialog::new()
+                    .set_title("Отключить подключение?")
+                    .set_description("Сервер будет остановлен, автозапуск удалён, а секреты и код доступа удалены из системного хранилища. Список папок сохранится.")
+                    .set_buttons(rfd::MessageButtons::OkCancel)
+                    .show()
+                    == rfd::MessageDialogResult::Ok
+                {
+                    service::disconnect(path)?;
+                    self.rebuild(path)?;
+                    self.health(&service::health(path), path);
                 }
                 return Ok(());
             }
@@ -290,7 +405,7 @@ impl Ui {
         }
         if id == "add" {
             if let Some(folder) = rfd::FileDialog::new()
-                .set_title("Разрешить ChatGPT чтение этой папки")
+                .set_title("Разрешить Gemini чтение этой папки")
                 .pick_folder()
             {
                 let mut c = Config::load(path)?;
@@ -353,6 +468,7 @@ impl Ui {
         Ok(())
     }
 }
+
 pub fn run(path: PathBuf) -> Result<()> {
     config::initialize(&path)?;
     let lock_path = path.with_extension("tray.lock");
@@ -405,17 +521,20 @@ pub fn run(path: PathBuf) -> Result<()> {
             Event::NewEvents(StartCause::Init) => match Ui::new(&path) {
                 Ok(v) => {
                     ui = Some(v);
-                    if Connection::load(&path).ok().flatten().is_none() && !connection::path(&path, "welcome.seen").is_ok_and(|p| p.exists()) {
+                    if Connection::load(&path).ok().flatten().is_none()
+                        && !connection::path(&path, "welcome.seen").is_ok_and(|p| p.exists())
+                    {
                         let _ = setup_proxy.send_event(UiEvent::Setup);
                     } else if Connection::load(&path).ok().flatten().is_some() {
                         let proxy = action_proxy.clone();
                         let folders = path.clone();
                         std::thread::spawn(move || {
-                            let result = service::control("start", &folders).map_err(|e| e.to_string());
+                            let result =
+                                service::control("start", &folders).map_err(|e| e.to_string());
                             let _ = proxy.send_event(UiEvent::Action(result));
                         });
                     }
-                },
+                }
                 Err(e) => {
                     alert(&e.to_string());
                     *flow = ControlFlow::Exit;
@@ -427,12 +546,18 @@ pub fn run(path: PathBuf) -> Result<()> {
                 }
             }
             Event::UserEvent(UiEvent::Action(Err(error))) => alert(&error),
-            Event::UserEvent(UiEvent::Setup) => if let Some(ui) = ui.as_mut() {
-                if let Ok(marker) = connection::path(&path, "welcome.seen") { let _ = connection::atomic_write(&marker, b"1"); }
-                rfd::MessageDialog::new().set_title("Добро пожаловать в Strigov Local MCP")
-                    .set_description("Пока ни одна папка не открыта для ChatGPT.\n\n1. Добавьте нужные папки в меню «Подключённые папки».\n2. В меню «Подключение ChatGPT» создайте свой туннель и runtime API key.\n3. Выберите «Настроить или сменить подключение» и укажите полученные данные.\n4. Подключите туннель в своём аккаунте ChatGPT.\n\nДля каждой машины используйте отдельный туннель.").show();
-                let _ = ui.rebuild(&path);
-            },
+            Event::UserEvent(UiEvent::Setup) => {
+                if let Some(ui) = ui.as_mut() {
+                    if let Ok(marker) = connection::path(&path, "welcome.seen") {
+                        let _ = connection::atomic_write(&marker, b"1");
+                    }
+                    rfd::MessageDialog::new()
+                        .set_title("Добро пожаловать в Gemini Local MCP")
+                        .set_description("Пока ни одна папка не открыта для Gemini.\n\n1. Добавьте нужные папки в меню «Подключённые папки».\n2. Настройте HTTPS-туннель на локальный порт (например, Tailscale Funnel: tailscale funnel --bg 8787).\n3. В меню «Подключение Gemini» выберите «Настроить URL и порт…» и укажите HTTPS URL туннеля.\n4. Добавьте выданный MCP URL и код доступа в gemini.google.com → Settings → Connected Apps → Custom apps.")
+                        .show();
+                    let _ = ui.rebuild(&path);
+                }
+            }
             Event::UserEvent(UiEvent::Menu(event)) => {
                 if let Some(ui) = ui.as_mut() {
                     let id = event.id.0.as_str();
@@ -441,12 +566,13 @@ pub fn run(path: PathBuf) -> Result<()> {
                         return;
                     }
                     if matches!(id, "start" | "stop" | "restart") {
-                        ui.status.set_text("Strigov Local MCP · применяем…");
+                        ui.status.set_text("Gemini Local MCP · применяем…");
                         let action = id.to_owned();
                         let proxy = action_proxy.clone();
                         let folders = path.clone();
                         std::thread::spawn(move || {
-                            let r = service::control(&action, &folders).map_err(|e| e.to_string());
+                            let r =
+                                service::control(&action, &folders).map_err(|e| e.to_string());
                             let _ = proxy.send_event(UiEvent::Action(r));
                         });
                         return;

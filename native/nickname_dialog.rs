@@ -4,7 +4,7 @@ use anyhow::Result;
 pub fn prompt(current: &str) -> Result<Option<String>> {
     text(
         "Прозвище папки",
-        "Название в меню и ChatGPT. Папка на диске не переименуется.",
+        "Название в меню и Gemini. Папка на диске не переименуется.",
         current,
         false,
     )
@@ -50,7 +50,7 @@ pub fn text(title: &str, description: &str, current: &str, secure: bool) -> Resu
 pub fn prompt(current: &str) -> Result<Option<String>> {
     text(
         "Прозвище папки",
-        "Название в меню и ChatGPT (папка на диске не переименуется):",
+        "Название в меню и Gemini (папка на диске не переименуется):",
         current,
         false,
     )

@@ -1,3 +1,4 @@
+use crate::vault::StoredSecrets;
 use anyhow::{Context, Result, bail};
 use axum::{
     Json, Router,
@@ -18,6 +19,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, VecDeque},
+    io::Read,
     sync::{Arc, Mutex},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -41,7 +43,8 @@ pub(crate) struct OAuthState {
     public_url: String,
     allowed_hosts: Vec<String>,
     resource_uri: String,
-    master_secret: [u8; 32],
+    registration_secret: [u8; 32],
+    token_secret: [u8; 32],
     passcode_hash: [u8; 32],
     used_codes: Mutex<HashMap<String, u64>>,
     failed_attempts: Mutex<VecDeque<u64>>,
@@ -49,7 +52,7 @@ pub(crate) struct OAuthState {
 
 impl OAuthState {
     pub(crate) fn from_env(public_url: &str) -> Result<(Arc<Self>, Option<String>)> {
-        let secret = match std::env::var("LOCAL_FILES_OAUTH_SECRET") {
+        let master = match std::env::var("LOCAL_FILES_OAUTH_SECRET") {
             Ok(raw) => decode_hex_32(raw.trim())
                 .context("LOCAL_FILES_OAUTH_SECRET must be exactly 64 hex characters (32 bytes)")?,
             Err(std::env::VarError::NotPresent) => random_bytes::<32>()?,
@@ -70,13 +73,44 @@ impl OAuthState {
                 bail!("LOCAL_FILES_PASSCODE is not valid UTF-8")
             }
         };
-        let state = Self::new(public_url, secret, &passcode)?;
+        let reg = derive_subkey(b"reg:", &master);
+        let tok = derive_subkey(b"tok:", &master);
+        let state = Self::new(public_url, reg, tok, &passcode)?;
         Ok((state, generated))
+    }
+
+    pub(crate) fn from_stored_secrets(
+        public_url: &str,
+        secrets: &StoredSecrets,
+    ) -> Result<Arc<Self>> {
+        let (reg, tok) = secrets
+            .validate()
+            .map_err(|_| anyhow::anyhow!("Invalid OAuth secrets payload"))?;
+        Self::new(public_url, reg, tok, &secrets.passcode)
+    }
+
+    pub(crate) fn from_secrets_json(public_url: &str, bytes: &[u8]) -> Result<Arc<Self>> {
+        let secrets = StoredSecrets::from_json(bytes)
+            .map_err(|_| anyhow::anyhow!("Invalid OAuth secrets payload"))?;
+        Self::from_stored_secrets(public_url, &secrets)
+    }
+
+    pub(crate) fn from_stdin(public_url: &str) -> Result<Arc<Self>> {
+        let mut buf = Vec::new();
+        std::io::stdin()
+            .take(4097)
+            .read_to_end(&mut buf)
+            .map_err(|_| anyhow::anyhow!("Failed to read OAuth secrets from stdin"))?;
+        if buf.len() > 4096 {
+            bail!("Invalid OAuth secrets payload");
+        }
+        Self::from_secrets_json(public_url, &buf)
     }
 
     pub(crate) fn new(
         public_url: &str,
-        master_secret: [u8; 32],
+        registration_secret: [u8; 32],
+        token_secret: [u8; 32],
         passcode: &str,
     ) -> Result<Arc<Self>> {
         let (normalized_url, allowed_hosts) = validate_public_url(public_url)?;
@@ -87,7 +121,8 @@ impl OAuthState {
             public_url: normalized_url,
             allowed_hosts,
             resource_uri,
-            master_secret,
+            registration_secret,
+            token_secret,
             passcode_hash,
             used_codes: Mutex::new(HashMap::new()),
             failed_attempts: Mutex::new(VecDeque::new()),
@@ -187,7 +222,7 @@ pub(crate) async fn require_bearer(
     let Some(now) = now_unix() else {
         return (StatusCode::INTERNAL_SERVER_ERROR, "Clock error").into_response();
     };
-    let Some(claims) = verify_token::<AccessClaims>(&state.master_secret, "access", token) else {
+    let Some(claims) = verify_token::<AccessClaims>(&state.token_secret, "access", token) else {
         return unauthorized(&state, Some("invalid_token"));
     };
     if claims.exp <= now || claims.aud != state.resource_uri || claims.scope != SCOPE {
@@ -324,7 +359,7 @@ async fn register(
     let claims = ClientClaims {
         r: redirect_uris.clone(),
     };
-    let Ok(client_id) = sign_token(&state.master_secret, "client", &claims) else {
+    let Ok(client_id) = sign_token(&state.registration_secret, "client", &claims) else {
         return oauth_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "server_error",
@@ -390,7 +425,8 @@ async fn authorize_get(
     let Some(redirect_uri) = query.redirect_uri.as_deref() else {
         return (StatusCode::BAD_REQUEST, "Missing redirect_uri").into_response();
     };
-    let Some(client) = verify_token::<ClientClaims>(&state.master_secret, "client", client_id)
+    let Some(client) =
+        verify_token::<ClientClaims>(&state.registration_secret, "client", client_id)
     else {
         return (StatusCode::BAD_REQUEST, "Invalid client_id").into_response();
     };
@@ -440,7 +476,7 @@ async fn authorize_get(
         sc: scope.to_owned(),
         exp: now.saturating_add(CSRF_TTL_SECS),
     };
-    let Ok(csrf) = sign_token(&state.master_secret, "csrf", &csrf_claims) else {
+    let Ok(csrf) = sign_token(&state.token_secret, "csrf", &csrf_claims) else {
         return (StatusCode::INTERNAL_SERVER_ERROR, "Signing error").into_response();
     };
     if csrf.len() > MAX_TOKEN_LEN {
@@ -481,7 +517,7 @@ async fn authorize_post(
     let Some(csrf_raw) = form.csrf.as_deref() else {
         return (StatusCode::BAD_REQUEST, "Missing authorization session").into_response();
     };
-    let Some(csrf) = verify_token::<CsrfClaims>(&state.master_secret, "csrf", csrf_raw) else {
+    let Some(csrf) = verify_token::<CsrfClaims>(&state.token_secret, "csrf", csrf_raw) else {
         return (
             StatusCode::BAD_REQUEST,
             "Invalid or expired authorization session",
@@ -524,7 +560,7 @@ async fn authorize_post(
         sc: csrf.sc,
         exp: now.saturating_add(CODE_TTL_SECS),
     };
-    let Ok(code) = sign_token(&state.master_secret, "code", &code_claims) else {
+    let Ok(code) = sign_token(&state.token_secret, "code", &code_claims) else {
         return (StatusCode::INTERNAL_SERVER_ERROR, "Signing error").into_response();
     };
     if code.len() > MAX_TOKEN_LEN {
@@ -679,7 +715,7 @@ fn handle_authorization_code(state: &OAuthState, req: TokenForm, now: u64) -> Re
             "Invalid code_verifier format",
         );
     }
-    let Some(claims) = verify_token::<CodeClaims>(&state.master_secret, "code", code_raw) else {
+    let Some(claims) = verify_token::<CodeClaims>(&state.token_secret, "code", code_raw) else {
         return oauth_error(
             StatusCode::BAD_REQUEST,
             "invalid_grant",
@@ -738,7 +774,7 @@ fn handle_refresh_token(state: &OAuthState, req: TokenForm, now: u64) -> Respons
             "Missing refresh_token",
         );
     };
-    let Some(claims) = verify_token::<RefreshClaims>(&state.master_secret, "refresh", refresh_raw)
+    let Some(claims) = verify_token::<RefreshClaims>(&state.token_secret, "refresh", refresh_raw)
     else {
         return oauth_error(
             StatusCode::BAD_REQUEST,
@@ -797,8 +833,8 @@ fn issue_token_pair(state: &OAuthState, client_id: &str, scope: &str, now: u64) 
         exp: now.saturating_add(REFRESH_TTL_SECS),
     };
     let (Ok(access_token), Ok(refresh_token)) = (
-        sign_token(&state.master_secret, "access", &access),
-        sign_token(&state.master_secret, "refresh", &refresh),
+        sign_token(&state.token_secret, "access", &access),
+        sign_token(&state.token_secret, "refresh", &refresh),
     ) else {
         return oauth_error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -980,7 +1016,7 @@ fn normalize_passcode(raw: &str) -> String {
         .collect()
 }
 
-fn validate_passcode(raw: &str) -> Result<()> {
+pub(crate) fn validate_passcode(raw: &str) -> Result<()> {
     anyhow::ensure!(
         !raw.chars().any(char::is_control),
         "Passcode must not contain control characters"
@@ -993,7 +1029,7 @@ fn validate_passcode(raw: &str) -> Result<()> {
     Ok(())
 }
 
-fn generate_passcode() -> Result<String> {
+pub(crate) fn generate_passcode() -> Result<String> {
     let bytes = random_bytes::<8>()?;
     let mut out = String::with_capacity(9);
     for (i, b) in bytes.iter().enumerate() {
@@ -1005,7 +1041,21 @@ fn generate_passcode() -> Result<String> {
     Ok(out)
 }
 
-fn decode_hex_32(hex: &str) -> Result<[u8; 32]> {
+#[cfg_attr(
+    not(all(feature = "desktop", any(target_os = "macos", target_os = "windows"))),
+    allow(dead_code)
+)]
+pub(crate) fn generate_hex_32() -> Result<String> {
+    let bytes = random_bytes::<32>()?;
+    let mut out = String::with_capacity(64);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    Ok(out)
+}
+
+pub(crate) fn decode_hex_32(hex: &str) -> Result<[u8; 32]> {
     anyhow::ensure!(
         hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()),
         "Expected 64 hexadecimal characters"
@@ -1033,6 +1083,13 @@ fn now_unix() -> Option<u64> {
         .duration_since(UNIX_EPOCH)
         .ok()
         .map(|d| d.as_secs())
+}
+
+fn derive_subkey(label: &[u8], master: &[u8; 32]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(label);
+    hasher.update(master);
+    hasher.finalize().into()
 }
 
 fn sha256(data: &[u8]) -> [u8; 32] {
@@ -1095,7 +1152,13 @@ mod tests {
     use super::*;
 
     fn test_state() -> Arc<OAuthState> {
-        OAuthState::new("https://box.tailnet.ts.net", [0x42u8; 32], "ABCD-2345").unwrap()
+        OAuthState::new(
+            "https://box.tailnet.ts.net",
+            [0x41u8; 32],
+            [0x42u8; 32],
+            "ABCD-2345",
+        )
+        .unwrap()
     }
 
     #[test]
@@ -1267,7 +1330,7 @@ mod tests {
         let now = 200;
 
         let expired_access = sign_token(
-            &state.master_secret,
+            &state.token_secret,
             "access",
             &AccessClaims {
                 cid: client_id_hash("c1"),
@@ -1278,11 +1341,11 @@ mod tests {
         )
         .unwrap();
         let verified_access =
-            verify_token::<AccessClaims>(&state.master_secret, "access", &expired_access).unwrap();
+            verify_token::<AccessClaims>(&state.token_secret, "access", &expired_access).unwrap();
         assert!(verified_access.exp <= now);
 
         let expired_csrf = sign_token(
-            &state.master_secret,
+            &state.token_secret,
             "csrf",
             &CsrfClaims {
                 cid: client_id_hash("c1"),
@@ -1296,13 +1359,13 @@ mod tests {
         )
         .unwrap();
         let verified_csrf =
-            verify_token::<CsrfClaims>(&state.master_secret, "csrf", &expired_csrf).unwrap();
+            verify_token::<CsrfClaims>(&state.token_secret, "csrf", &expired_csrf).unwrap();
         assert!(verified_csrf.exp <= now);
 
         let verifier = "a".repeat(43);
         let challenge = URL_SAFE_NO_PAD.encode(sha256(verifier.as_bytes()));
         let expired_code = sign_token(
-            &state.master_secret,
+            &state.token_secret,
             "code",
             &CodeClaims {
                 jti: "jti-exp".into(),
@@ -1332,7 +1395,7 @@ mod tests {
         assert_eq!(code_resp.status(), StatusCode::BAD_REQUEST);
 
         let expired_refresh = sign_token(
-            &state.master_secret,
+            &state.token_secret,
             "refresh",
             &RefreshClaims {
                 cid: client_id_hash("c1"),
@@ -1357,5 +1420,148 @@ mod tests {
             now,
         );
         assert_eq!(refresh_resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn rotating_token_secret_invalidates_tokens_but_preserves_client_id() {
+        let before = test_state();
+        let after = OAuthState::new(
+            "https://box.tailnet.ts.net",
+            before.registration_secret,
+            [0x99u8; 32],
+            "EFGH-6789",
+        )
+        .unwrap();
+
+        let redirect_uri = "https://oauth-redirect.googleusercontent.com/r/x";
+        let client_id = sign_token(
+            &before.registration_secret,
+            "client",
+            &ClientClaims {
+                r: vec![redirect_uri.into()],
+            },
+        )
+        .unwrap();
+        let verifier = "a".repeat(43);
+        let challenge = URL_SAFE_NO_PAD.encode(sha256(verifier.as_bytes()));
+        let cid_h = client_id_hash(&client_id);
+
+        let old_access = sign_token(
+            &before.token_secret,
+            "access",
+            &AccessClaims {
+                cid: cid_h.clone(),
+                aud: before.resource_uri.clone(),
+                scope: SCOPE.into(),
+                exp: u64::MAX,
+            },
+        )
+        .unwrap();
+        let old_refresh = sign_token(
+            &before.token_secret,
+            "refresh",
+            &RefreshClaims {
+                cid: cid_h.clone(),
+                aud: before.resource_uri.clone(),
+                scope: SCOPE.into(),
+                exp: u64::MAX,
+            },
+        )
+        .unwrap();
+        let old_code = sign_token(
+            &before.token_secret,
+            "code",
+            &CodeClaims {
+                jti: "jti-old".into(),
+                cid: cid_h.clone(),
+                ru: redirect_uri.into(),
+                cc: challenge.clone(),
+                res: before.resource_uri.clone(),
+                sc: SCOPE.into(),
+                exp: u64::MAX,
+            },
+        )
+        .unwrap();
+        let old_csrf = sign_token(
+            &before.token_secret,
+            "csrf",
+            &CsrfClaims {
+                cid: cid_h.clone(),
+                ru: redirect_uri.into(),
+                cc: challenge.clone(),
+                st: None,
+                res: before.resource_uri.clone(),
+                sc: SCOPE.into(),
+                exp: u64::MAX,
+            },
+        )
+        .unwrap();
+
+        // All old session artifacts and passcode must be rejected after rotation.
+        assert!(verify_token::<AccessClaims>(&after.token_secret, "access", &old_access).is_none());
+        assert!(
+            verify_token::<RefreshClaims>(&after.token_secret, "refresh", &old_refresh).is_none()
+        );
+        assert!(verify_token::<CodeClaims>(&after.token_secret, "code", &old_code).is_none());
+        assert!(verify_token::<CsrfClaims>(&after.token_secret, "csrf", &old_csrf).is_none());
+        assert!(!after.verify_passcode("ABCD-2345"));
+        assert!(after.verify_passcode("EFGH-6789"));
+
+        // Cached client_id stays valid and can complete a fresh authorization code exchange.
+        assert!(
+            verify_token::<ClientClaims>(&after.registration_secret, "client", &client_id)
+                .is_some()
+        );
+        let new_code = sign_token(
+            &after.token_secret,
+            "code",
+            &CodeClaims {
+                jti: "jti-new".into(),
+                cid: cid_h,
+                ru: redirect_uri.into(),
+                cc: challenge,
+                res: after.resource_uri.clone(),
+                sc: SCOPE.into(),
+                exp: 2_000_000,
+            },
+        )
+        .unwrap();
+        let resp = handle_authorization_code(
+            &after,
+            TokenForm {
+                grant_type: Some("authorization_code".into()),
+                code: Some(new_code),
+                redirect_uri: Some(redirect_uri.into()),
+                client_id: Some(client_id),
+                code_verifier: Some(verifier),
+                refresh_token: None,
+                resource: None,
+                scope: None,
+            },
+            1_000_000,
+        );
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn from_secrets_json_validates_and_never_leaks_secret_in_error() {
+        let secrets = StoredSecrets {
+            version: 1,
+            registration_secret: "11".repeat(32),
+            token_secret: "22".repeat(32),
+            passcode: "ABCD-2345".into(),
+        };
+        let compact = secrets.to_compact_json().unwrap();
+        let state = OAuthState::from_secrets_json("https://box.tailnet.ts.net", compact.as_bytes())
+            .unwrap();
+        assert!(state.verify_passcode("ABCD-2345"));
+
+        let leak_marker = "SUPER_SECRET_LEAK_MARKER_9999";
+        let bad = format!(r#"{{"version":2,"passcode":"{leak_marker}"}}"#);
+        let err = OAuthState::from_secrets_json("https://box.tailnet.ts.net", bad.as_bytes())
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(!err.contains(leak_marker), "{err}");
     }
 }
