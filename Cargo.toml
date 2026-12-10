@@ -12,6 +12,7 @@ desktop = ["dep:tao", "dep:tray-icon", "dep:rfd", "dep:objc2", "dep:objc2-app-ki
 
 [dependencies]
 anyhow = "1"
+axum = { version = "0.8", default-features = false, features = ["tokio", "http1", "json", "form", "query"] }
 base64 = "0.22"
 cap-std = "4.0.3"
 calamine = { version = "0.36", default-features = false }
@@ -20,6 +21,7 @@ chrono = { version = "0.4", default-features = false, features = ["std"] }
 codepage = "0.1"
 encoding_rs = "0.8"
 fs4 = "1.1"
+getrandom = "0.4"
 hayro-ccitt = { version = "0.4", default-features = false }
 hayro-jbig2 = { version = "0.3", default-features = false }
 hayro-jpeg2000 = { version = "0.4", default-features = false }
@@ -31,12 +33,13 @@ mail-parser = { version = "0.11", features = ["full_encoding"] }
 percent-encoding = "2"
 regex = "1"
 quick-xml = "0.41"
-rmcp = { version = "3.5.0", default-features = false, features = ["server", "transport-io"] }
+rmcp = { version = "3.5.0", default-features = false, features = ["server", "transport-io", "transport-streamable-http-server"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 tempfile = "3"
 tiff = "0.11"
-tokio = { version = "1", features = ["rt", "sync", "time"] }
+tokio = { version = "1", features = ["rt", "sync", "time", "net", "signal"] }
 zip = { version = "8.6", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [dev-dependencies]
@@ -55,7 +58,6 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = ["s
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSAlert", "NSApplication", "NSButton", "NSControl", "NSResponder", "NSTextField", "NSSecureTextField", "NSView", "NSWindow"], optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-sha2 = "0.10"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_Security_Credentials", "Win32_Globalization"], optional = true }
 
 [[bin]]

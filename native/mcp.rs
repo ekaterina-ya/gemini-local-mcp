@@ -4,9 +4,18 @@ use serde_json::{Value, json};
 use std::{path::PathBuf, sync::Arc};
 
 #[derive(Clone)]
-struct Server {
+pub(crate) struct Server {
     config: PathBuf,
     gate: Arc<tokio::sync::Semaphore>,
+}
+
+impl Server {
+    pub(crate) fn new(config: PathBuf) -> Self {
+        Self {
+            config,
+            gate: Arc::new(tokio::sync::Semaphore::new(1)),
+        }
+    }
 }
 
 fn tools() -> Vec<Tool> {
@@ -214,10 +223,7 @@ pub fn serve(config: PathBuf) -> anyhow::Result<()> {
         .max_blocking_threads(2)
         .build()?
         .block_on(async {
-            let server = Server {
-                config,
-                gate: Arc::new(tokio::sync::Semaphore::new(1)),
-            };
+            let server = Server::new(config);
             let running = server.serve(rmcp::transport::stdio()).await?;
             eprintln!("Strigov Local MCP Rust MCP ready (read-only)");
             running.waiting().await?;
