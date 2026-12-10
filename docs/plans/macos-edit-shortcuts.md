@@ -6,7 +6,8 @@
 Причина: приложение создаёт только меню значка в трее. Главное меню
 NSApplication с командами редактирования не устанавливается.
 
-Файлы: `native/tray.rs`, `Cargo.toml`, `Cargo.lock`, этот план. Использовать существующие
+Файлы: `native/tray.rs`, `Cargo.toml`, `Cargo.lock`,
+`docs/distribution-readme.txt`, `docs/distribution-readme-windows.txt`, этот план. Использовать существующие
 `tray_icon::menu::{Menu, Submenu, PredefinedMenuItem}` без новых зависимостей.
 Создать отдельное главное меню с подменю «Правка» и стандартными командами
 Undo, Redo, Cut, Copy, Paste, Select All. Установить через `init_for_nsapp`
@@ -19,6 +20,8 @@ Undo, Redo, Cut, Copy, Paste, Select All. Установить через `init_
 до 2.2.2 и запустить существующий workflow `release.yml` для нового тега
 `v2.2.2-gemini.1`; дождаться результата и предоставить установщик Mac.
 Workflow собирает также Windows; его логику не менять.
+Синхронизировать заголовки обеих вложенных инструкций с версией 2.2.2:
+проверка дистрибутива требует точного совпадения версии в инструкции и бинарнике.
 
 Приёмка: `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`,
 `cargo test --locked`. MCP-слой не затронут, поэтому `npm run check` не требуется.

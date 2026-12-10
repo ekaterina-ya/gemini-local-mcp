@@ -1,4 +1,4 @@
-Gemini Local MCP 2.2.1
+Gemini Local MCP 2.2.2
 
 УСТАНОВКА НА macOS
 
