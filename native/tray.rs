@@ -47,6 +47,8 @@ fn alert(message: &str) {
 
 struct Ui {
     tray: TrayIcon,
+    #[cfg(target_os = "macos")]
+    _app_menu: Menu,
     icons: [Icon; 2],
     connected: bool,
     status: MenuItem,
@@ -57,6 +59,24 @@ struct Ui {
 
 impl Ui {
     fn new(path: &std::path::Path) -> Result<Self> {
+        // AppKit routes Command-key editing shortcuts through the application
+        // menu, including in modal NSAlert fields. The tray menu is separate.
+        #[cfg(target_os = "macos")]
+        let app_menu = {
+            let menu = Menu::new();
+            let edit = Submenu::new("Правка", true);
+            edit.append_items(&[
+                &PredefinedMenuItem::undo(Some("Отменить")),
+                &PredefinedMenuItem::redo(Some("Повторить")),
+                &PredefinedMenuItem::separator(),
+                &PredefinedMenuItem::cut(Some("Вырезать")),
+                &PredefinedMenuItem::copy(Some("Копировать")),
+                &PredefinedMenuItem::paste(Some("Вставить")),
+                &PredefinedMenuItem::select_all(Some("Выделить всё")),
+            ])?;
+            menu.append(&edit)?;
+            menu
+        };
         let icons = [icon(true)?, icon(false)?];
         let builder = TrayIconBuilder::new()
             .with_icon(icons[0].clone())
@@ -66,6 +86,8 @@ impl Ui {
         let tray = builder.build()?;
         let mut ui = Self {
             tray,
+            #[cfg(target_os = "macos")]
+            _app_menu: app_menu,
             icons,
             connected: false,
             status: MenuItem::new("Проверка состояния…", false, None),
@@ -74,6 +96,9 @@ impl Ui {
             actions: HashMap::new(),
         };
         ui.rebuild(path)?;
+        // Install only after fallible setup, and retain for the UI's lifetime.
+        #[cfg(target_os = "macos")]
+        ui._app_menu.init_for_nsapp();
         Ok(ui)
     }
 
