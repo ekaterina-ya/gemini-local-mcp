@@ -153,7 +153,7 @@ impl Ui {
             folders.append(&MenuItem::new("Папки пока не подключены", false, None))?;
         }
         folders.append(&PredefinedMenuItem::separator())?;
-        folders.append(&MenuItem::with_id("add", "Добавить папку…", true, None))?;
+        folders.append(&MenuItem::with_id("add", "Добавить папки…", true, None))?;
         menu.append(&PredefinedMenuItem::separator())?;
         menu.append(&folders)?;
         menu.append(&MenuItem::with_id("logs", "Открыть журнал", true, None))?;
@@ -214,23 +214,27 @@ impl Ui {
     fn configure(&mut self, path: &std::path::Path) -> Result<()> {
         let old = Connection::load(path).ok().flatten();
         let initial_url = old.as_ref().map(|c| c.public_url.as_str()).unwrap_or("");
-        let Some(url) = nickname_dialog::text(
-            "Подключение к Gemini",
-            "Введите публичный HTTPS URL вашего туннеля (например, https://my-mac.tailnet.ts.net). Без /mcp в конце.",
+        let Some(raw_url) = nickname_dialog::text(
+            "Публичный HTTPS URL туннеля",
+            "Скопируйте готовый HTTPS URL целиком из вывода Tailscale Funnel (или Cloudflare Tunnel) и вставьте сюда (⌘V / Ctrl+V). Вбивать адрес вручную не нужно.",
             initial_url,
+            Some("https://имя-устройства.tailxxxxx.ts.net"),
             false,
         )?
         else {
             return Ok(());
         };
+        let trimmed = raw_url.trim().trim_end_matches('/');
+        let url = trimmed.strip_suffix("/mcp").unwrap_or(trimmed);
         let initial_port = old
             .as_ref()
             .map(|c| c.port.to_string())
             .unwrap_or_else(|| http::DEFAULT_PORT.to_string());
         let Some(port_raw) = nickname_dialog::text(
             "Локальный порт",
-            "Порт на 127.0.0.1, на который проксирует ваш туннель (например, tailscale funnel 8787).",
+            "Локальный порт на 127.0.0.1, на который проксирует туннель (обычно 8787).",
             &initial_port,
+            Some("8787"),
             false,
         )?
         else {
@@ -246,12 +250,12 @@ impl Ui {
             .and_then(|c| StoredSecrets::load(&c.credential_id).ok().map(|s| (c, s)));
         let (next, secrets, is_new_secret) = match existing_secrets {
             Some((prev, secrets)) => (
-                Connection::with_credential_id(&url, port, prev.credential_id.clone())?,
+                Connection::with_credential_id(url, port, prev.credential_id.clone())?,
                 secrets,
                 false,
             ),
             None => (
-                Connection::new(&url, port)?,
+                Connection::new(url, port)?,
                 StoredSecrets::generate()?,
                 true,
             ),
@@ -265,7 +269,7 @@ impl Ui {
             .collect::<Vec<_>>()
             .join(", ");
         let description = format!(
-            "MCP URL: {}\nЛокальный порт: 127.0.0.1:{}\n\nДоступ только для чтения к папкам: {}.\n\nУбедитесь, что ваш туннель проксирует этот HTTPS URL на 127.0.0.1:{}.",
+            "MCP URL: {}\nЛокальный порт: 127.0.0.1:{}\n\nДоступ только для чтения к папкам: {}.\nПапки можно добавлять и отключать в любой момент — они становятся доступны сразу, без перезапуска.\n\nУбедитесь, что ваш туннель проксирует этот HTTPS URL на 127.0.0.1:{}.",
             next.mcp_url(),
             next.port,
             if names.is_empty() {
@@ -309,29 +313,25 @@ impl Ui {
         self.rebuild(path)?;
         service::control("start", path)?;
         self.health(&service::health(path), path);
-        rfd::MessageDialog::new()
-            .set_title("Сервер запущен")
-            .set_description(format!(
-                "В gemini.google.com → Settings → Connected Apps → Custom apps → Add a custom app вставьте:\n\nMCP URL: {}\nКод доступа: {}\n\nКод сохранён в системном хранилище; его всегда можно посмотреть в меню «Подключение Gemini».",
-                next.mcp_url(),
-                secrets.passcode
-            ))
-            .show();
+        nickname_dialog::show_copyable(
+            "Сервер запущен",
+            "В gemini.google.com откройте Customize → Connectors → + Custom и вставьте MCP URL и код доступа (текст ниже можно выделить и скопировать):",
+            &format!("{}\n{}", next.mcp_url(), secrets.passcode),
+        )?;
         Ok(())
     }
 
     fn show_passcode(&self, path: &std::path::Path) -> Result<()> {
         let conn = Connection::load(path)?.context("Сначала настройте подключение к Gemini")?;
         let secrets = StoredSecrets::load(&conn.credential_id)?;
-        rfd::MessageDialog::new()
-            .set_title("Данные для подключения Gemini")
-            .set_description(format!(
-                "MCP URL: {}\nЛокальный порт: 127.0.0.1:{}\nКод доступа: {}",
-                conn.mcp_url(),
-                conn.port,
-                secrets.passcode
-            ))
-            .show();
+        nickname_dialog::show_copyable(
+            "Данные для подключения Gemini",
+            &format!(
+                "Локальный порт: 127.0.0.1:{}\nПуть в Gemini: Customize → Connectors → + Custom\n(Выделите и скопируйте MCP URL или код ниже):",
+                conn.port
+            ),
+            &format!("{}\n{}", conn.mcp_url(), secrets.passcode),
+        )?;
         Ok(())
     }
 
@@ -353,13 +353,11 @@ impl Ui {
         rotated.save(&conn.credential_id)?;
         service::control("start", path)?;
         self.health(&service::health(path), path);
-        rfd::MessageDialog::new()
-            .set_title("Сессии сброшены")
-            .set_description(format!(
-                "Старые токены отозваны.\n\nНовый код доступа: {}",
-                rotated.passcode
-            ))
-            .show();
+        nickname_dialog::show_copyable(
+            "Сессии сброшены",
+            "Старые токены отозваны. Скопируйте новый код доступа для переподключения в Gemini:",
+            &rotated.passcode,
+        )?;
         Ok(())
     }
 
@@ -404,14 +402,29 @@ impl Ui {
             _ => {}
         }
         if id == "add" {
-            if let Some(folder) = rfd::FileDialog::new()
-                .set_title("Разрешить Gemini чтение этой папки")
-                .pick_folder()
+            if let Some(folders) = rfd::FileDialog::new()
+                .set_title("Выберите папки для чтения в Gemini (можно несколько)")
+                .pick_folders()
             {
                 let mut c = Config::load(path)?;
-                c.add(&folder)?;
-                c.save(path)?;
-                self.rebuild(path)?;
+                let mut added = 0usize;
+                let mut first_err: Option<anyhow::Error> = None;
+                for folder in folders {
+                    match c.add(&folder) {
+                        Ok(()) => added += 1,
+                        Err(e) => {
+                            if first_err.is_none() {
+                                first_err = Some(e);
+                            }
+                        }
+                    }
+                }
+                if added > 0 {
+                    c.save(path)?;
+                    self.rebuild(path)?;
+                } else if let Some(err) = first_err {
+                    return Err(err);
+                }
             }
             return Ok(());
         }
@@ -551,9 +564,16 @@ pub fn run(path: PathBuf) -> Result<()> {
                     if let Ok(marker) = connection::path(&path, "welcome.seen") {
                         let _ = connection::atomic_write(&marker, b"1");
                     }
+                    let tray_location = if cfg!(target_os = "macos") {
+                        "в верхней строке меню (справа возле часов)"
+                    } else {
+                        "в системном трее (возле часов)"
+                    };
                     rfd::MessageDialog::new()
                         .set_title("Добро пожаловать в Gemini Local MCP")
-                        .set_description("Пока ни одна папка не открыта для Gemini.\n\n1. Добавьте нужные папки в меню «Подключённые папки».\n2. Настройте HTTPS-туннель на локальный порт (например, Tailscale Funnel: tailscale funnel --bg 8787).\n3. В меню «Подключение Gemini» выберите «Настроить URL и порт…» и укажите HTTPS URL туннеля.\n4. Добавьте выданный MCP URL и код доступа в gemini.google.com → Settings → Connected Apps → Custom apps.")
+                        .set_description(format!(
+                            "У приложения нет отдельного окна — всё управление через значок серверной стойки {tray_location}.\n\n1. Включите HTTPS-туннель на порт 8787 (например, через Tailscale Funnel) и скопируйте выданный HTTPS URL.\n2. Нажмите значок стойки → «Подключение Gemini» → «Настроить URL и порт…» и вставьте скопированный URL целиком.\n3. В gemini.google.com откройте Customize → Connectors → + Custom и вставьте MCP URL и код доступа.\n4. В меню «Подключённые папки» → «Добавить папки…» выберите нужные папки (можно сразу несколько). Папки можно добавлять и отключать в любой момент — они становятся доступны сразу, без перезапуска."
+                        ))
                         .show();
                     let _ = ui.rebuild(&path);
                 }

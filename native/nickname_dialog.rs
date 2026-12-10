@@ -1,16 +1,13 @@
 use anyhow::Result;
 
 #[cfg(target_os = "macos")]
-pub fn prompt(current: &str) -> Result<Option<String>> {
-    text(
-        "Прозвище папки",
-        "Название в меню и Gemini. Папка на диске не переименуется.",
-        current,
-        false,
-    )
-}
-#[cfg(target_os = "macos")]
-pub fn text(title: &str, description: &str, current: &str, secure: bool) -> Result<Option<String>> {
+pub fn text(
+    title: &str,
+    description: &str,
+    current: &str,
+    placeholder: Option<&str>,
+    secure: bool,
+) -> Result<Option<String>> {
     use objc2::MainThreadMarker;
     use objc2_app_kit::{
         NSAlert, NSAlertFirstButtonReturn, NSApplication, NSSecureTextField, NSTextField,
@@ -30,12 +27,15 @@ pub fn text(title: &str, description: &str, current: &str, secure: bool) -> Resu
     let password = NSSecureTextField::new(mtm);
     let field: &NSTextField = if secure { &password } else { &ordinary };
     field.setStringValue(&NSString::from_str(current));
+    if let Some(hint) = placeholder {
+        field.setPlaceholderString(Some(&NSString::from_str(hint)));
+    }
     field.setBezeled(true);
     field.setEditable(true);
     field.setSelectable(true);
     field.setFrame(NSRect::new(
         NSPoint::new(0.0, 0.0),
-        NSSize::new(330.0, 24.0),
+        NSSize::new(360.0, 24.0),
     ));
 
     alert.setAccessoryView(Some(field));
@@ -46,19 +46,78 @@ pub fn text(title: &str, description: &str, current: &str, secure: bool) -> Resu
     Ok((result == NSAlertFirstButtonReturn).then(|| field.stringValue().to_string()))
 }
 
+#[cfg(target_os = "macos")]
+pub fn show_copyable(title: &str, description: &str, value: &str) -> Result<()> {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSAlert, NSApplication, NSTextField};
+    use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+
+    let mtm = MainThreadMarker::new()
+        .ok_or_else(|| anyhow::anyhow!("Dialog requires the main thread"))?;
+    let alert = NSAlert::new(mtm);
+    alert.setMessageText(&NSString::from_str(title));
+    alert.setInformativeText(&NSString::from_str(description));
+    alert.addButtonWithTitle(&NSString::from_str("Готово"));
+    let field = NSTextField::textFieldWithString(&NSString::from_str(value), mtm);
+    field.setBezeled(true);
+    field.setEditable(false);
+    field.setSelectable(true);
+    let lines = value.lines().count().max(1) as f64;
+    field.setFrame(NSRect::new(
+        NSPoint::new(0.0, 0.0),
+        NSSize::new(380.0, (lines * 20.0 + 10.0).min(120.0)),
+    ));
+    alert.setAccessoryView(Some(&field));
+    alert.window().setInitialFirstResponder(Some(&field));
+    #[allow(deprecated)]
+    NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
+    let _ = alert.runModal();
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+pub fn prompt(current: &str) -> Result<Option<String>> {
+    text(
+        "Прозвище папки",
+        "Название в меню и Gemini. Папка на диске не переименуется.",
+        current,
+        None,
+        false,
+    )
+}
+
 #[cfg(target_os = "windows")]
 pub fn prompt(current: &str) -> Result<Option<String>> {
     text(
         "Прозвище папки",
         "Название в меню и Gemini (папка на диске не переименуется):",
         current,
+        None,
         false,
     )
 }
 
 #[cfg(target_os = "windows")]
-pub fn text(title: &str, description: &str, current: &str, secure: bool) -> Result<Option<String>> {
-    windows::prompt(title, description, current, secure)
+pub fn text(
+    title: &str,
+    description: &str,
+    current: &str,
+    _placeholder: Option<&str>,
+    secure: bool,
+) -> Result<Option<String>> {
+    windows::prompt(title, description, current, secure, false)
+}
+
+#[cfg(target_os = "windows")]
+pub fn show_copyable(title: &str, description: &str, value: &str) -> Result<()> {
+    let _ = windows::prompt(
+        title,
+        description,
+        &value.replace('\n', "\r\n"),
+        false,
+        true,
+    )?;
+    Ok(())
 }
 #[cfg(target_os = "windows")]
 mod windows {
@@ -74,6 +133,7 @@ mod windows {
         initial: Vec<u16>,
         description: String,
         secure: bool,
+        readonly: bool,
         result: Option<String>,
     }
     fn wide(s: &str) -> Vec<u16> {
@@ -98,14 +158,26 @@ mod windows {
                         "",
                         WS_BORDER
                             | WS_TABSTOP
-                            | ES_AUTOHSCROLL as u32
-                            | if state.secure { ES_PASSWORD as u32 } else { 0 },
+                            | if state.readonly {
+                                ES_READONLY as u32 | ES_MULTILINE as u32 | ES_AUTOHSCROLL as u32
+                            } else {
+                                ES_AUTOHSCROLL as u32
+                                    | if state.secure { ES_PASSWORD as u32 } else { 0 }
+                            },
                         1001,
-                        (10, 33, 240, 16),
+                        if state.readonly {
+                            (10, 31, 240, 26)
+                        } else {
+                            (10, 33, 240, 16)
+                        },
                     ),
                     (
                         "BUTTON",
-                        "Сохранить",
+                        if state.readonly {
+                            "Готово"
+                        } else {
+                            "Сохранить"
+                        },
                         WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
                         IDOK,
                         (121, 62, 62, 18),
@@ -186,6 +258,7 @@ mod windows {
         description: &str,
         current: &str,
         secure: bool,
+        readonly: bool,
     ) -> Result<Option<String>> {
         // WORD-packed DLGTEMPLATE, aligned to DWORD for Win32.
         let style = WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME as u32 | DS_CENTER as u32;
@@ -216,6 +289,7 @@ mod windows {
             initial: wide(current),
             description: description.into(),
             secure,
+            readonly,
             result: None,
         };
         let outcome = unsafe {
