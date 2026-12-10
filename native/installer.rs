@@ -11,18 +11,28 @@ use std::{
 };
 
 #[cfg(not(target_os = "windows"))]
+const BUNDLE_ID: &str = "app.localfiles.gemini.desktop";
+#[cfg(not(target_os = "windows"))]
+const APP_NAME: &str = "Gemini Local MCP.app";
+#[cfg(target_os = "macos")]
+const TRAY_LABEL: &str = "app.localfiles.gemini.tray";
+#[cfg(target_os = "macos")]
+const SERVER_LABEL: &str = "app.localfiles.gemini.server";
+
+#[cfg(not(target_os = "windows"))]
 fn payload() -> Result<PathBuf> {
     let executable = std::env::current_exe()?;
     Ok(executable
         .parent()
         .context("Missing executable directory")?
-        .join("../Resources/Strigov Local MCP.app"))
+        .join("../Resources")
+        .join(APP_NAME))
 }
+
 #[cfg(not(target_os = "windows"))]
 fn verify(app: &Path) -> Result<()> {
     anyhow::ensure!(
-        app.join("Contents/MacOS/local-files").is_file()
-            && app.join("Contents/Resources/tunnel-client").is_file(),
+        app.join("Contents/MacOS/local-files").is_file(),
         "В установщике отсутствуют обязательные файлы. Скачайте полный дистрибутив."
     );
     let result = Command::new("/usr/bin/codesign")
@@ -32,6 +42,7 @@ fn verify(app: &Path) -> Result<()> {
     anyhow::ensure!(result.status.success(), "Нарушена целостность приложения");
     Ok(())
 }
+
 #[cfg(not(target_os = "windows"))]
 fn copy_tree(source: &Path, destination: &Path) -> Result<()> {
     fs::create_dir_all(destination)?;
@@ -53,6 +64,46 @@ fn copy_tree(source: &Path, destination: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(target_os = "windows"))]
+#[derive(Debug, PartialEq, Eq)]
+enum Existing {
+    Missing,
+    Empty,
+    Ours,
+}
+
+#[cfg(not(target_os = "windows"))]
+fn ensure_safe_destination(destination: &Path) -> Result<Existing> {
+    let metadata = match fs::symlink_metadata(destination) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Existing::Missing),
+        Err(e) => return Err(e.into()),
+    };
+    anyhow::ensure!(
+        metadata.is_dir() && !metadata.file_type().is_symlink(),
+        "Путь установки занят файлом или ссылкой: {}",
+        destination.display()
+    );
+    if fs::read_dir(destination)?.next().is_none() {
+        return Ok(Existing::Empty);
+    }
+    let ours = plist::Value::from_file(destination.join("Contents/Info.plist"))
+        .ok()
+        .and_then(|v| {
+            v.as_dictionary()?
+                .get("CFBundleIdentifier")?
+                .as_string()
+                .map(str::to_owned)
+        })
+        .is_some_and(|id| id == BUNDLE_ID);
+    anyhow::ensure!(
+        ours,
+        "Папка установки содержит чужое приложение или файлы и не будет изменена: {}",
+        destination.display()
+    );
+    Ok(Existing::Ours)
+}
+
 #[cfg(target_os = "macos")]
 fn gui_pids(app: &Path) -> Result<Vec<i32>> {
     let executable = app.join("Contents/MacOS/local-files");
@@ -72,10 +123,11 @@ fn gui_pids(app: &Path) -> Result<Vec<i32>> {
         })
         .collect())
 }
+
 #[cfg(target_os = "macos")]
 fn stop(app: &Path) -> Result<()> {
     let domain = format!("gui/{}", unsafe { libc::getuid() });
-    for label in ["app.localfiles.tray", "app.localfiles.tunnel"] {
+    for label in [TRAY_LABEL, SERVER_LABEL] {
         let _ = Command::new("/bin/launchctl")
             .args(["bootout", &format!("{domain}/{label}")])
             .output();
@@ -91,19 +143,19 @@ fn stop(app: &Path) -> Result<()> {
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
-    anyhow::bail!("Закройте Strigov Local MCP и повторите установку")
+    anyhow::bail!("Закройте Gemini Local MCP и повторите установку")
 }
 
 #[cfg(target_os = "macos")]
 fn launch(app: &Path) -> Result<()> {
     let home = PathBuf::from(std::env::var_os("HOME").context("HOME unavailable")?);
-    let settings = home.join("Library/Application Support/Local Files");
+    let settings = home.join("Library/Application Support/Local Files Gemini");
     let logs = settings.join("logs");
     fs::create_dir_all(&logs)?;
     let agents = home.join("Library/LaunchAgents");
     fs::create_dir_all(&agents)?;
     let mut values = plist::Dictionary::new();
-    values.insert("Label".into(), "app.localfiles.tray".into());
+    values.insert("Label".into(), TRAY_LABEL.into());
     values.insert(
         "ProgramArguments".into(),
         plist::Value::Array(vec![
@@ -131,13 +183,13 @@ fn launch(app: &Path) -> Result<()> {
             .into_owned()
             .into(),
     );
-    let target = agents.join("app.localfiles.tray.plist");
+    let target = agents.join(format!("{TRAY_LABEL}.plist"));
     let mut temp = tempfile::NamedTempFile::new_in(&agents)?;
     plist::Value::Dictionary(values).to_writer_xml(&mut temp)?;
     temp.persist(&target)?;
     let domain = format!("gui/{}", unsafe { libc::getuid() });
     let _ = Command::new("/bin/launchctl")
-        .args(["enable", &format!("{domain}/app.localfiles.tray")])
+        .args(["enable", &format!("{domain}/{TRAY_LABEL}")])
         .output()?;
     let result = Command::new("/bin/launchctl")
         .arg("bootstrap")
@@ -146,7 +198,7 @@ fn launch(app: &Path) -> Result<()> {
         .output()?;
     anyhow::ensure!(
         result.status.success(),
-        "Приложение установлено, но автозапуск не удалось включить. Откройте Strigov Local MCP из папки Applications."
+        "Приложение установлено, но автозапуск не удалось включить. Откройте Gemini Local MCP из папки Applications."
     );
     Ok(())
 }
@@ -158,75 +210,41 @@ fn install(source: &Path, destination: &Path, _launch_after: bool) -> Result<()>
         destination.is_absolute() && destination.file_name().is_some(),
         "Select an absolute installation path"
     );
-    anyhow::ensure!(
-        !destination.is_symlink(),
-        "Installation path cannot be a symlink"
-    );
+    let state = ensure_safe_destination(destination)?;
     let parent = destination
         .parent()
         .context("Invalid installation directory")?;
     fs::create_dir_all(parent)?;
     let stage = tempfile::Builder::new()
-        .prefix(".local-files-install-")
+        .prefix(".gemini-local-mcp-install-")
         .tempdir_in(parent)?;
-    let staged = stage.path().join("Strigov Local MCP.app");
+    let staged = stage.path().join(APP_NAME);
     copy_tree(source, &staged)?;
     verify(&staged)?;
-    let mut previous = Vec::new();
-    if destination.exists() {
-        previous.push(destination.to_owned());
-    }
-    // Only migrate our generic 2.1 bundle. The older personal installation has
-    // a different identity and must not be mistaken for a distribution update.
-    #[cfg(target_os = "macos")]
-    if destination
-        .file_name()
-        .is_some_and(|n| n == "Strigov Local MCP.app")
-    {
-        let old = parent.join("Local Files.app");
-        if !old.is_symlink()
-            && plist::Value::from_file(old.join("Contents/Info.plist"))
-                .ok()
-                .and_then(|v| {
-                    v.as_dictionary()?
-                        .get("CFBundleIdentifier")?
-                        .as_string()
-                        .map(str::to_owned)
-                })
-                .is_some_and(|id| id == "app.localfiles.desktop")
-        {
-            previous.push(old);
-        }
-    }
     // The complete replacement is ready before the existing application is stopped.
     #[cfg(target_os = "macos")]
     if _launch_after {
         stop(destination)?;
-        for app in &previous {
-            if app != destination {
-                stop(app)?;
-            }
-        }
     }
-    let mut backups = Vec::new();
-    let replacement = (|| -> Result<()> {
-        for app in &previous {
+    match state {
+        Existing::Missing => fs::rename(&staged, destination)?,
+        Existing::Empty => {
+            fs::remove_dir(destination)?;
+            fs::rename(&staged, destination)?;
+        }
+        Existing::Ours => {
             let folder = tempfile::Builder::new()
-                .prefix("Strigov Local MCP backup ")
+                .prefix("Gemini Local MCP backup ")
                 .tempdir_in(parent)?
                 .keep();
-            let backup = folder.join(app.file_name().context("Invalid app name")?);
-            fs::rename(app, &backup)?;
-            backups.push((app, backup));
+            let backup = folder.join(destination.file_name().context("Invalid app name")?);
+            fs::rename(destination, &backup)?;
+            if let Err(error) = fs::rename(&staged, destination) {
+                fs::rename(&backup, destination)?;
+                let _ = fs::remove_dir(&folder);
+                return Err(error.into());
+            }
         }
-        fs::rename(&staged, destination)?;
-        Ok(())
-    })();
-    if let Err(error) = replacement {
-        for (app, backup) in backups.iter().rev() {
-            fs::rename(backup, app)?;
-        }
-        return Err(error);
     }
     #[cfg(target_os = "macos")]
     if _launch_after {
@@ -255,20 +273,32 @@ fn run() -> Result<()> {
         "Usage: local-files-installer [--check | --install-to PATH --no-launch]"
     );
     let home = PathBuf::from(std::env::var_os("HOME").context("HOME unavailable")?);
-    let destination = home.join("Applications/Strigov Local MCP.app");
-    let button = rfd::MessageDialog::new().set_title("Установка Strigov Local MCP")
-        .set_description(format!("Strigov Local MCP {}\\n\\nПриложение будет установлено в:\\n{}\\n\\nПри первом запуске выберите папки и настройте собственное подключение к ChatGPT. Дистрибутив не содержит аккаунтов, ключей или подключённых папок.\\n\\nПри обновлении пользовательские настройки сохраняются.", env!("CARGO_PKG_VERSION"), destination.display()).replace("\\n", "\n"))
-        .set_buttons(rfd::MessageButtons::OkCancelCustom("Установить".into(), "Отмена".into())).show();
+    let destination = home.join("Applications").join(APP_NAME);
+    let button = rfd::MessageDialog::new()
+        .set_title("Установка Gemini Local MCP")
+        .set_description(format!(
+            "Gemini Local MCP {}\n\nПриложение будет установлено в:\n{}\n\nПри первом запуске выберите папки, настройте ваш HTTPS-туннель (например, Tailscale Funnel) и подключите коннектор в Gemini. Дистрибутив не содержит аккаунтов, ключей или подключённых папок.\n\nПри обновлении пользовательские настройки сохраняются.",
+            env!("CARGO_PKG_VERSION"),
+            destination.display()
+        ))
+        .set_buttons(rfd::MessageButtons::OkCancelCustom(
+            "Установить".into(),
+            "Отмена".into(),
+        ))
+        .show();
     if button != rfd::MessageDialogResult::Custom("Установить".into())
         && button != rfd::MessageDialogResult::Ok
     {
         return Ok(());
     }
     install(&source, &destination, true)?;
-    rfd::MessageDialog::new().set_title("Strigov Local MCP установлен")
-        .set_description("Приложение запущено. Нажмите значок серверной стойки в строке меню, добавьте папки и настройте подключение к своему аккаунту ChatGPT.").show();
+    rfd::MessageDialog::new()
+        .set_title("Gemini Local MCP установлен")
+        .set_description("Приложение запущено. Нажмите значок серверной стойки в верхней строке меню, настройте HTTPS-туннель и добавьте папки для Gemini.")
+        .show();
     Ok(())
 }
+
 fn main() {
     #[cfg(target_os = "windows")]
     let result = installer_windows::run();
@@ -279,11 +309,61 @@ fn main() {
             eprintln!("{error:#}");
         } else {
             rfd::MessageDialog::new()
-                .set_title("Установка Strigov Local MCP")
+                .set_title("Установка Gemini Local MCP")
                 .set_level(rfd::MessageLevel::Error)
                 .set_description(format!("{error:#}"))
                 .show();
         }
         std::process::exit(1);
+    }
+}
+
+#[cfg(all(test, not(target_os = "windows")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ensure_safe_destination_protects_foreign_apps_files_and_symlinks() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+
+        let missing = temp.path().join("Gemini Local MCP.app");
+        assert_eq!(ensure_safe_destination(&missing)?, Existing::Missing);
+
+        let empty = temp.path().join("Empty.app");
+        fs::create_dir(&empty)?;
+        assert_eq!(ensure_safe_destination(&empty)?, Existing::Empty);
+
+        let ours = temp.path().join("Ours.app");
+        fs::create_dir_all(ours.join("Contents"))?;
+        let mut dict = plist::Dictionary::new();
+        dict.insert("CFBundleIdentifier".into(), BUNDLE_ID.into());
+        plist::Value::Dictionary(dict).to_file_xml(ours.join("Contents/Info.plist"))?;
+        assert_eq!(ensure_safe_destination(&ours)?, Existing::Ours);
+
+        // Original Strigov Local MCP bundle must never be overwritten.
+        let upstream = temp.path().join("Strigov Local MCP.app");
+        fs::create_dir_all(upstream.join("Contents"))?;
+        let mut up_dict = plist::Dictionary::new();
+        up_dict.insert("CFBundleIdentifier".into(), "app.localfiles.desktop".into());
+        plist::Value::Dictionary(up_dict).to_file_xml(upstream.join("Contents/Info.plist"))?;
+        assert!(ensure_safe_destination(&upstream).is_err());
+
+        // Plain non-empty folder, regular file, and symlink must all be rejected.
+        let foreign_dir = temp.path().join("Foreign");
+        fs::create_dir(&foreign_dir)?;
+        fs::write(foreign_dir.join("note.txt"), "keep")?;
+        assert!(ensure_safe_destination(&foreign_dir).is_err());
+
+        let regular = temp.path().join("file.txt");
+        fs::write(&regular, "x")?;
+        assert!(ensure_safe_destination(&regular).is_err());
+
+        #[cfg(unix)]
+        {
+            let link = temp.path().join("Link.app");
+            std::os::unix::fs::symlink(&ours, &link)?;
+            assert!(ensure_safe_destination(&link).is_err());
+        }
+        Ok(())
     }
 }

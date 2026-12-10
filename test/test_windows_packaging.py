@@ -11,16 +11,17 @@ class WindowsPackagingTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             payload = pathlib.Path(temp)
             (payload / 'licenses').mkdir()
-            (payload / 'tunnel-client.exe').write_bytes(b'runtime')
             (payload / 'local-files.exe').write_bytes(b'app')
+            (payload / 'licenses/LICENSE.txt').write_text('mit')
             (payload / 'licenses/NOTICE.txt').write_text('n')
             (payload / 'install-manifest.json').write_text('{}')
-            manifest = package.build_manifest(payload, '2.1.1')
+            manifest = package.build_manifest(payload, '2.2.1')
         self.assertEqual([f['path'] for f in manifest['files']],
-                         ['licenses/NOTICE.txt', 'local-files.exe', 'tunnel-client.exe'])
-        self.assertEqual(manifest['files'][1]['bytes'], 3)
-        self.assertEqual(len(manifest['files'][1]['sha256']), 64)
-        self.assertEqual((manifest['product'], manifest['platform']), ('app.localfiles.desktop', 'windows-amd64'))
+                         ['licenses/LICENSE.txt', 'licenses/NOTICE.txt', 'local-files.exe'])
+        self.assertEqual(manifest['files'][2]['bytes'], 3)
+        self.assertEqual(len(manifest['files'][2]['sha256']), 64)
+        self.assertEqual((manifest['product'], manifest['platform']),
+                         ('app.localfiles.gemini.desktop', 'windows-amd64'))
 
     def test_unsafe_paths_are_rejected(self):
         for bad in ['', '../x', '/x', 'a\\b', 'C:/x', 'a//b', './a', 'a:stream']:
@@ -36,9 +37,12 @@ class WindowsPackagingTest(unittest.TestCase):
                 package.check_private_data(root, ['C:\\Users\\dev'])
             (root / 'app.exe').write_bytes(b'clean')
             package.check_private_data(root, ['C:\\Users\\dev'])
-            (root / 'connection.json').write_text('{}')
-            with self.assertRaises(SystemExit):
-                package.check_private_data(root, ['C:\\Users\\dev'])
+            for forbidden in ('connection.json', 'folders.tray.lock', '.env.local'):
+                marker = root / forbidden
+                marker.write_text('{}')
+                with self.assertRaises(SystemExit, msg=forbidden):
+                    package.check_private_data(root, ['C:\\Users\\dev'])
+                marker.unlink()
 
 
 if __name__ == '__main__':

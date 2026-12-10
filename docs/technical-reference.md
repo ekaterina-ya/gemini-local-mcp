@@ -2,7 +2,7 @@
 
 [← README на русском](../README.md) · [English README](../README.en.md)
 
-Подробности протокола, обработки форматов, ограничений и сборки Strigov Local MCP. Для установки и первого подключения используйте README. Справка перенесена из README при обновлении документации для версии 2.2.0.
+Подробности протокола, обработки форматов, ограничений и сборки Gemini Local MCP (форк `strigov-local-mcp` под веб-чат Gemini). Для установки и первого подключения используйте README.
 
 ## Инструменты MCP
 
@@ -44,46 +44,46 @@ DOCX не восстанавливает автоматическую нумер
 
 Изображения автоматически ориентируются по EXIF и уменьшаются до длинной стороны 2048 px. `region: {x,y,width,height}` задаёт доли 0–1 уже ориентированного изображения для увеличения фрагмента; `page` выбирает страницу TIFF (с 1). `inspect_document` показывает размеры изображения и число страниц TIFF. У PDF без `page` по-прежнему читается текстовый слой; в заголовках и обзоре есть подсказка для просмотра страницы.
 
-Ветка по эксперименту Ф1 — **A+pdf**: изображения приходят напрямую, одностраничный PDF служит редким fallback для страниц, чьё изображение нельзя извлечь. Для каждого embedded PDF resource ChatGPT спрашивает **Allow file materialization?**. Разрешения **Allow once** / **Always allow for this chat** действуют только в текущем чате; одобрите запрос, чтобы модель увидела страницу.
+В веб-чате `gemini.google.com` блоки `type: "image"` и бинарные PDF `resource` на стороне клиента Google сейчас отбрасываются (модель видит только метаданные из текстового резюме / `structuredContent`). На уровне сервера поддержка извлечения изображений и сканов сохранена, чтобы она заработала автоматически при включении поддержки на стороне Gemini.
 
 ## Как это работает
 
 ```mermaid
 flowchart LR
-    chat["ChatGPT"] -->|"Secure MCP Tunnel"| tunnel
+    chat["Gemini (gemini.google.com)"] -->|"HTTPS · Streamable HTTP + OAuth 2.1"| tunnel
 
     subgraph computer["Ваш компьютер"]
-        tunnel["tunnel-client"] -->|"MCP по stdio"| worker["local-files"]
-        worker -->|"Только чтение"| folders["Выбранные папки"]
+        tunnel["Внешний HTTPS-туннель<br/>(Tailscale Funnel / cloudflared)"] -->|"HTTP 127.0.0.1:8787"| server["local-files serve-http"]
+        server -->|"Только чтение (cap-std)"| folders["Выбранные папки"]
     end
 
     classDef cloud fill:#edf4ee,stroke:#53745b,color:#193b2b
     classDef local fill:#f7f4ec,stroke:#8b907b,color:#293d31
     classDef files fill:#fff0cc,stroke:#bc9144,color:#5b4219
     class chat cloud
-    class tunnel,worker local
+    class tunnel,server local
     class folders files
     style computer fill:#f8faf7,stroke:#a4b5a2,color:#293d31
 ```
 
-Туннельный клиент входит в дистрибутив и запускает worker `local-files`. Значок Strigov Local MCP управляет настройками папок и подключения, показывает статус и диагностику.
+Внешний HTTPS-туннель пользователя проксирует запросы на локальный `127.0.0.1:<port>`, где работает фоновый `local-files serve-http`. Значок Gemini Local MCP управляет настройками папок, URL/портом, кодом доступа и сбросом сессий, а также проверяет `/healthz`.
 
 <details>
 <summary><b>Технические подробности</b></summary>
 
-- Интерфейс построен на `tao`, `tray-icon` и `rfd`, большую часть времени «спит» до события. Диагностика выполняется раз в 5 секунд отдельным потоком без запуска shell.
-- MCP-сервер написан на Rust (`rmcp`, однопоточный Tokio); одновременно выполняется одна дисковая операция.
-- Закреплённая версия туннельного клиента и контрольные суммы — в [`scripts/tunnel-client.lock.json`](../scripts/tunnel-client.lock.json).
-- Приложение управляет только тем компьютером, на котором запущено. Объединение нескольких компьютеров за одним коннектором не реализовано.
+- Интерфейс построен на `tao`, `tray-icon` и `rfd`, большую часть времени «спит» до события. Диагностика выполняется раз в 5 секунд отдельным потоком по loopback HTTP (`GET /healthz`, проверка `ok: true` и `service: "gemini-local-mcp"`) без запуска shell и TLS.
+- MCP-сервер написан на Rust (`rmcp` Streamable HTTP + `axum`, однопоточный Tokio); все HTTP-запросы разделяют один `Semaphore(1)` — одновременно выполняется одна дисковая операция.
+- OAuth 2.1 (PKCE S256, RFC 9728, RFC 8414, RFC 7591 DCR, RFC 8707) работает stateless на HMAC-SHA256 с разделением ключей `registration_secret` (подпись `client_id`) и `token_secret` (подпись `csrf`/`code`/`access`/`refresh`).
+- Режим `serve` / `worker` (stdio) сохранён для локального тестирования и совместимости.
 
 </details>
 
 ## Безопасность
 
 - **Доступ через `cap-std`.** Выход через `..`, абсолютные пути и внешние симлинки запрещён; поиск симлинки не обходит. Закрыты `.env*`, `.git`, `.ssh`, `.aws`, `node_modules` и приватные ключи.
-- **Seatbelt на macOS.** Worker запускается через `sandbox-exec` с политикой, запрещающей запись файлов, сеть и создание дочерних процессов. Если `sandbox-exec` недоступен, worker не запускается.
-- **Windows.** Песочницы уровня ОС, аналогичной Seatbelt, здесь нет: защита обеспечивается ограничениями на уровне кода (`cap-std`, список закрытых имён, только чтение) и очищенным окружением процесса worker.
-- **Чистое окружение worker.** Worker стартует с явным минимальным набором переменных; ключ туннеля до него не доходит.
+- **Seatbelt на macOS.** Фоновый `serve-http` запускается через `/usr/bin/sandbox-exec` с политикой, запрещающей запись файлов, `process-fork` и любые исходящие сетевые соединения (разрешён только bind/inbound на `localhost:<port>`). Секреты передаются через одноразовый `pipe` с `FD_CLOEXEC` и очищенным окружением (`env_clear`).
+- **Windows.** Песочницы уровня ОС, аналогичной Seatbelt, здесь нет: фоновый сервер запускается in-process задачей планировщика `Local Files Gemini MCP` (без процессов-сирот при остановке); защита обеспечивается `cap-std`, блоклистом, режимом только для чтения и OAuth 2.1.
+- **Системное хранилище секретов.** Ключи OAuth и код доступа хранятся только в macOS Keychain / Windows Credential Manager (`app.localfiles.gemini.oauth`) и никогда не попадают в `folders.json`, `connection.json`, логи или аргументы CLI.
 - **Атомарные настройки.** Некорректная конфигурация закрывает доступ (`CONFIG_UNAVAILABLE`), а не открывает его.
 Лимиты источников и ответов разделены:
 
@@ -110,7 +110,9 @@ flowchart LR
 
 ## Статус проверок
 
-Опубликованные сборки 2.2.1: macOS arm64 и Windows x64. Результаты проверок установщиков и перечень непроверенных сценариев приведены в [релизе 2.2.1](https://github.com/strigov/strigov-local-mcp/releases/tag/v2.2.1). Минимальная версия macOS, заданная сборкой, — 13; отдельная машина с macOS 13 не тестировалась. Intel macOS и Windows ARM64 не входят в опубликованные сборки.
+Форк `Gemini Local MCP` (база `strigov-local-mcp` 2.2.1):
+- **macOS arm64 (Apple Silicon):** установщик `Gemini-Local-MCP-2.2.1-macos-arm64.dmg` собирается и проверяется через `scripts/verify-distribution.py`; OAuth 2.1 + PKCE + Streamable HTTP проверены на живом `gemini.google.com`. Минимальная версия macOS, заданная сборкой, — 13; отдельная машина с macOS 13 не тестировалась.
+- **Windows x64:** упаковка покрыта unit-тестами `test/test_windows_packaging.py` и `native/installer_windows.rs`; сборка и полная проверка выполняются на Windows x64 через `scripts/build-installer-windows.ps1` и `scripts/verify-windows-distribution.py` (или в CI `workflow_dispatch`). Intel macOS и Windows ARM64 в релизные сборки не входят.
 
 ## Сборка из исходников
 
@@ -121,12 +123,12 @@ flowchart LR
 
 ```sh
 sh scripts/build-installer.sh
-python3 scripts/verify-distribution.py dist/Strigov-Local-MCP-<версия>-macos-arm64.dmg
+python3 scripts/verify-distribution.py dist/Gemini-Local-MCP-<версия>-macos-arm64.dmg
 ```
 
-`build-native.sh` определяет архитектуру текущего Mac, получает закреплённый по SHA-256 официальный runtime туннеля, убирает локальные пути из бинарников и собирает пакет по явному списку файлов. `build-installer.sh` создаёт DMG и файл `.sha256`. Для подписи задайте `LOCAL_FILES_SIGNING_IDENTITY`; нотариализация выполняется отдельно. Скрипт не читает рабочие профили туннеля и Keychain.
+`build-native.sh` собирает релизные бинарники без локальных путей в метаданных и пакует бандлы по явному списку файлов (`package-macos.py`, включая MIT `LICENSE.txt` и `Third Party Notices.txt`). `build-installer.sh` создаёт DMG и файл `.sha256` (с basename для проверки в «Загрузках»). Для подписи задайте `LOCAL_FILES_SIGNING_IDENTITY`; нотариализация выполняется отдельно. Скрипт не читает пользовательские настройки и Keychain.
 
-Проверка дистрибутива монтирует DMG, ставит приложение во временный каталог, проверяет пустые настройки, обновление с сохранением папок и резервной копией, подписи и отсутствие личных данных, затем запускает MCP-тесты через установленный Seatbelt worker. Результат записывается рядом в `.verification.json`. Рабочие службы и настройки пользователя не изменяются.
+Проверка дистрибутива монтирует DMG, ставит приложение во временный каталог, проверяет пустые настройки, обновление с сохранением папок и `connection.json`, отказ на чужую папку, нетронутость соседнего `Strigov Local MCP.app`, подписи, отсутствие личных данных, а также запускает живые проверки `serve-http --secrets-stdin` и stdio MCP. Результат записывается рядом в `.verification.json`. Рабочие службы и настройки пользователя не изменяются.
 
 </details>
 
@@ -135,10 +137,10 @@ python3 scripts/verify-distribution.py dist/Strigov-Local-MCP-<версия>-mac
 
 ```powershell
 pwsh -NoProfile -File scripts/build-installer-windows.ps1
-python -B scripts/verify-windows-distribution.py dist/Strigov-Local-MCP-<версия>-windows-x64.zip --output-root artifacts/windows-checks
+python -B scripts/verify-windows-distribution.py dist/Gemini-Local-MCP-<версия>-windows-x64.zip --output-root artifacts/windows-checks
 ```
 
-Проверка ставит приложение из ZIP только в изолированные каталоги, проверяет обновление, отказы и MCP через установленный worker. Для MCP-тестов нужно право создавать symlink (режим разработчика Windows). Подробнее — [docs/windows-validation.md](windows-validation.md).
+Проверка ставит приложение из ZIP только в изолированные каталоги, проверяет обновление, отказы, `serve-http --secrets-stdin` (`packaged-http-oauth-probe`) и MCP через установленный worker. Для Node MCP-тестов нужно право создавать symlink (режим разработчика Windows). Подробнее — [docs/windows-validation.md](windows-validation.md).
 
 </details>
 
@@ -163,14 +165,14 @@ npm run check
 
 | Путь | Содержимое |
 |---|---|
-| `native/` | Rust-код: значок и меню, MCP-сервер, файловый слой, подключение, хранилище ключа, установщики |
-| `scripts/` | Сборка и упаковка дистрибутивов, проверка, получение runtime туннеля |
+| `native/` | Rust-код: значок и меню, MCP-сервер (`mcp.rs`, `http.rs`), OAuth 2.1 (`oauth.rs`), файловый слой и парсеры, служба, хранилище секретов, установщики |
+| `scripts/` | Сборка, упаковка и верификация дистрибутивов macOS и Windows |
+| `tests/` | Интеграционный тест macOS Seatbelt + `serve-http --secrets-stdin` |
 | `test/` | Интеграционные тесты MCP (Node) и тест упаковки Windows |
-| `docs/` | Инструкции внутри дистрибутивов, отчёты проверок, планы |
+| `docs/` | Инструкции внутри дистрибутивов, техническая справка, планы этапов |
 
-## Отчёты проверок
+## Отчёты проверок (архив базового апстрима `strigov-local-mcp`)
 
 - [Значок и прозвища](tray-nicknames-verification-2026-10-12.md).
 - [Дистрибутив macOS](distribution-verification-2026-10-12.md).
 - [Windows и установщик](windows-verification-2026-10-13.md).
-- Актуальные результаты сборки 2.2.1 приложены к [релизу](https://github.com/strigov/strigov-local-mcp/releases/tag/v2.2.1).

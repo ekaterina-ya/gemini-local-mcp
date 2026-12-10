@@ -10,12 +10,12 @@ use std::{
     process::Command,
 };
 
-const PRODUCT: &str = "app.localfiles.desktop";
+const PRODUCT: &str = "app.localfiles.gemini.desktop";
 const PLATFORM: &str = "windows-amd64";
 const MANIFEST: &str = "install-manifest.json";
-const EXECUTABLES: [&str; 2] = ["local-files.exe", "tunnel-client.exe"];
+const EXECUTABLES: [&str; 1] = ["local-files.exe"];
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-const BUSY: &str = "Strigov Local MCP запущен. Остановите туннель и закройте значок в трее, затем повторите установку.";
+const BUSY: &str = "Gemini Local MCP запущен. Остановите сервер и закройте значок в трее, затем повторите установку.";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -217,7 +217,7 @@ fn install(source: &Path, destination: &Path) -> Result<()> {
         .context("Invalid installation directory")?;
     fs::create_dir_all(parent)?;
     let stage = tempfile::Builder::new()
-        .prefix(".strigov-local-mcp-install-")
+        .prefix(".gemini-local-mcp-install-")
         .tempdir_in(parent)?;
     let staged = stage.path().join("app");
     copy_payload(&manifest, source, &staged)?;
@@ -231,7 +231,7 @@ fn install(source: &Path, destination: &Path) -> Result<()> {
         Existing::Ours => {
             ensure_not_running(destination)?;
             let folder = tempfile::Builder::new()
-                .prefix("Strigov Local MCP backup ")
+                .prefix("Gemini Local MCP backup ")
                 .tempdir_in(parent)?
                 .keep();
             let backup = folder.join(destination.file_name().context("Invalid name")?);
@@ -265,9 +265,9 @@ pub fn run() -> Result<()> {
     );
     let destination =
         PathBuf::from(std::env::var_os("LOCALAPPDATA").context("LOCALAPPDATA unavailable")?)
-            .join("Programs/Strigov Local MCP");
-    let button = rfd::MessageDialog::new().set_title("Установка Strigov Local MCP")
-        .set_description(format!("Strigov Local MCP {}\n\nПриложение будет установлено в:\n{}\n\nПри первом запуске выберите папки и настройте собственное подключение к ChatGPT. Дистрибутив не содержит аккаунтов, ключей или подключённых папок.\n\nПри обновлении пользовательские настройки сохраняются.", env!("CARGO_PKG_VERSION"), destination.display()))
+            .join("Programs/Gemini Local MCP");
+    let button = rfd::MessageDialog::new().set_title("Установка Gemini Local MCP")
+        .set_description(format!("Gemini Local MCP {}\n\nПриложение будет установлено в:\n{}\n\nПри первом запуске выберите папки, настройте HTTPS-туннель (например, Tailscale Funnel) и подключите коннектор в Gemini. Дистрибутив не содержит аккаунтов, ключей или подключённых папок.\n\nПри обновлении пользовательские настройки сохраняются.", env!("CARGO_PKG_VERSION"), destination.display()))
         .set_buttons(rfd::MessageButtons::OkCancelCustom("Установить".into(), "Отмена".into())).show();
     if button != rfd::MessageDialogResult::Custom("Установить".into())
         && button != rfd::MessageDialogResult::Ok
@@ -280,8 +280,8 @@ pub fn run() -> Result<()> {
         .current_dir(&destination)
         .spawn()
         .context("Приложение установлено, но не запустилось. Откройте local-files.exe из папки установки.")?;
-    rfd::MessageDialog::new().set_title("Strigov Local MCP установлен")
-        .set_description(format!("Приложение установлено в:\n{}\n\nНажмите значок серверной стойки в области уведомлений, добавьте папки и настройте подключение к своему аккаунту ChatGPT.", destination.display()))
+    rfd::MessageDialog::new().set_title("Gemini Local MCP установлен")
+        .set_description(format!("Приложение установлено в:\n{}\n\nНажмите значок серверной стойки в области уведомлений, настройте HTTPS-туннель и добавьте папки для Gemini.", destination.display()))
         .show();
     Ok(())
 }
@@ -294,9 +294,9 @@ mod tests {
         let dir = root.join("payload");
         fs::create_dir_all(dir.join("licenses"))?;
         let files = [
+            ("licenses/LICENSE.txt", "mit"),
             ("licenses/NOTICE.txt", "notice"),
             ("local-files.exe", "app"),
-            ("tunnel-client.exe", "runtime"),
         ];
         let mut entries = Vec::new();
         for (name, content) in files {
@@ -323,7 +323,7 @@ mod tests {
         fs::write(source.join("local-files.exe"), "ap!")?;
         assert!(verify(&source).is_err());
         fs::write(source.join("local-files.exe"), "app")?;
-        fs::remove_file(source.join("tunnel-client.exe"))?;
+        fs::remove_file(source.join("licenses/NOTICE.txt"))?;
         assert!(verify(&source).is_err());
         for bad in ["../x", "a\\b", "C:/x", "a//b", "./a", "a:stream"] {
             assert!(relative(bad).is_err(), "{bad}");
@@ -334,10 +334,10 @@ mod tests {
     #[test]
     fn update_keeps_backup_and_rejects_foreign_or_busy_targets() -> Result<()> {
         let temp = tempfile::Builder::new()
-            .prefix("Strigov QA's Тест ")
+            .prefix("Gemini QA's Тест ")
             .tempdir()?;
         let source = payload(temp.path())?;
-        let destination = temp.path().join("Programs/Strigov Local MCP");
+        let destination = temp.path().join("Programs/Gemini Local MCP");
         install(&source, &destination)?;
         verify(&destination)?;
 
@@ -349,16 +349,16 @@ mod tests {
             .filter(|e| {
                 e.file_name()
                     .to_string_lossy()
-                    .starts_with("Strigov Local MCP backup ")
+                    .starts_with("Gemini Local MCP backup ")
             })
             .collect();
         assert_eq!(backups.len(), 1);
-        let old = backups[0].path().join("Strigov Local MCP/local-files.exe");
+        let old = backups[0].path().join("Gemini Local MCP/local-files.exe");
         assert_eq!(fs::read_to_string(old)?, "old");
 
         let busy = fs::File::open(destination.join("local-files.exe"))?;
         let error = install(&source, &destination).unwrap_err();
-        assert!(format!("{error:#}").contains("Остановите туннель"));
+        assert!(format!("{error:#}").contains("Остановите сервер"));
         drop(busy);
         verify(&destination)?;
 
@@ -369,7 +369,7 @@ mod tests {
         assert_eq!(fs::read_to_string(foreign.join("data.txt"))?, "keep");
         assert_eq!(fs::read_dir(&foreign)?.count(), 1);
 
-        fs::write(source.join("tunnel-client.exe"), "tampered")?;
+        fs::write(source.join("local-files.exe"), "tampered")?;
         assert!(install(&source, &temp.path().join("Fresh")).is_err());
         assert!(!temp.path().join("Fresh").exists());
         Ok(())

@@ -17,7 +17,13 @@ jobs:
           node-version: 22
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo clippy --locked --no-default-features --all-targets -- -D warnings
       - run: cargo test --locked
+      - run: cargo test --locked --no-default-features
+      - name: Windows packaging unit tests
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == "Windows" ]]; then python -m unittest test/test_windows_packaging.py; else python3 -m unittest test/test_windows_packaging.py; fi
       - run: cargo build --release --locked
       - run: npm ci --ignore-scripts
       - name: Native MCP integration

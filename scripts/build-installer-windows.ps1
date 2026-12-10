@@ -1,4 +1,4 @@
-# Builds dist/Strigov-Local-MCP-<version>-windows-x64.zip on native Windows x64.
+# Builds dist/Gemini-Local-MCP-<version>-windows-x64.zip on native Windows x64.
 $ErrorActionPreference = 'Stop'
 $project = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 Set-Location $project
@@ -13,8 +13,6 @@ if ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne 'X64
 $hostTriple = (rustc -vV | Select-String '^host: ').ToString().Substring(6)
 if ($hostTriple -ne 'x86_64-pc-windows-msvc') { throw "Unexpected Rust host $hostTriple" }
 
-Invoke-Native 'Runtime fetch' { python -B scripts/fetch-tunnel-runtime.py --platform windows-amd64 }
-
 # Keep developer paths out of the shipped binaries; only this process is affected.
 $homeDir = [Environment]::GetFolderPath('UserProfile')
 # The last matching prefix wins in rustc, so the project (inside home) goes last.
@@ -27,7 +25,7 @@ Invoke-Native 'Release build' { cargo build --release --locked --bins }
 Invoke-Native 'Packaging' { python -B scripts/package-windows.py --target-dir $targetDir }
 
 $version = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"').Matches[0].Groups[1].Value
-$zip = Join-Path $project "dist/Strigov-Local-MCP-$version-windows-x64.zip"
+$zip = Join-Path $project "dist/Gemini-Local-MCP-$version-windows-x64.zip"
 $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLowerInvariant()
 $recorded = (Get-Content -LiteralPath "$zip.sha256" -Raw).Split(' ')[0]
 if ($hash -ne $recorded) { throw 'SHA-256 sidecar mismatch' }

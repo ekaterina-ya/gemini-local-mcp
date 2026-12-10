@@ -5,7 +5,7 @@ Nothing is installed into the user's profile: every path lives under a new
 attempt directory, the app always gets an explicit --config, no tray or
 scheduled task is started, and no real account or key is used.
 """
-import argparse, datetime, hashlib, json, os, pathlib, platform, re, secrets, shutil, subprocess, sys, zipfile
+import argparse, datetime, hashlib, json, os, pathlib, platform, re, secrets, shutil, socket, subprocess, sys, time, urllib.error, urllib.request, zipfile
 
 project = pathlib.Path(__file__).resolve().parent.parent
 checks = []
@@ -59,6 +59,60 @@ def tool(args):
         return f'unavailable: {error}'
 
 
+def probe_http_server(exe, config):
+    with socket.socket() as s:
+        s.bind(('127.0.0.1', 0))
+        port = s.getsockname()[1]
+    secrets_payload = json.dumps({
+        'version': 1,
+        'registration_secret': '11' * 32,
+        'token_secret': '22' * 32,
+        'passcode': 'ABCD-2345',
+    })
+    server = subprocess.Popen(
+        [str(exe), 'serve-http', '--config', str(config),
+         '--public-url', 'https://qa.tailnet.ts.net', '--port', str(port), '--secrets-stdin'],
+        stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        server.stdin.write(secrets_payload)
+        server.stdin.close()
+        deadline = time.monotonic() + 5.0
+        health_data = None
+        while time.monotonic() < deadline:
+            if server.poll() is not None:
+                return False, f'serve-http exited early: {server.stderr.read()}'
+            try:
+                with urllib.request.urlopen(f'http://127.0.0.1:{port}/healthz', timeout=0.5) as resp:
+                    if resp.status == 200:
+                        health_data = json.loads(resp.read().decode('utf-8'))
+                        break
+            except Exception:
+                time.sleep(0.05)
+        if health_data != {'ok': True, 'service': 'gemini-local-mcp'}:
+            return False, f'Unexpected /healthz: {health_data}'
+        req = urllib.request.Request(
+            f'http://127.0.0.1:{port}/mcp',
+            data=b'{}',
+            headers={'Host': 'qa.tailnet.ts.net', 'Content-Type': 'application/json'},
+            method='POST',
+        )
+        try:
+            urllib.request.urlopen(req, timeout=2.0)
+            return False, 'Unauthenticated /mcp succeeded'
+        except urllib.error.HTTPError as err:
+            if err.code != 401 or 'resource_metadata=' not in err.headers.get('WWW-Authenticate', ''):
+                return False, f'Unexpected /mcp status {err.code}'
+        return True, None
+    finally:
+        server.terminate()
+        try:
+            server.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            server.kill()
+            server.wait(timeout=5)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('zip')
@@ -88,18 +142,24 @@ def main():
         if unsafe:
             return finish(attempt, archive, digest, [])
         bundle.extractall(extracted)
-    layout = {'local-files-installer.exe', 'Read Me.txt', 'payload/local-files.exe',
-              'payload/tunnel-client.exe', 'payload/install-manifest.json'}
-    record('zip-layout', layout <= set(names), detail=str(sorted(layout - set(names))))
+    layout = {
+        'local-files-installer.exe',
+        'Read Me.txt',
+        'payload/local-files.exe',
+        'payload/licenses/LICENSE.txt',
+        'payload/install-manifest.json',
+    }
+    record('zip-layout', layout <= set(names) and 'payload/tunnel-client.exe' not in set(names),
+           detail=str(sorted(layout - set(names))))
     installer = extracted / 'local-files-installer.exe'
 
     code, out, ok, log = run('installer-check', [installer, '--check'])
     record('installer-check', ok and 'verified' in out, code, [log])
 
-    target = work / 'Programs' / 'Strigov Local MCP'
+    target = work / 'Programs' / 'Gemini Local MCP'
     code, _, ok, log = run('install-clean', [installer, '--install-to', target, '--no-launch'])
     record('install-clean', ok and (target / 'local-files.exe').is_file()
-           and (target / 'tunnel-client.exe').is_file(), code, [log])
+           and not (target / 'tunnel-client.exe').exists(), code, [log])
     installed = tree(target) if target.exists() else []
     payload = {e['path']: e for e in tree(extracted / 'payload')}
     record('installed-matches-payload', {e['path']: e for e in installed} == payload)
@@ -110,7 +170,7 @@ def main():
     if not m:
         raise SystemExit('Malformed or missing version in Cargo.toml')
     expected_version = m[1]
-    expected_app_version = f'Strigov Local MCP {expected_version}'
+    expected_app_version = f'Gemini Local MCP {expected_version}'
     manifest_file = extracted / 'payload' / 'install-manifest.json'
     manifest_version = json.loads(manifest_file.read_text(encoding='utf-8')).get('version') if manifest_file.is_file() else None
     readme = extracted / 'Read Me.txt'
@@ -135,13 +195,17 @@ def main():
 
     # Update: settings outside the app folder stay byte-identical, old app goes to backup.
     connection = settings / 'connection.json'
-    connection.write_text(json.dumps({'version': 1, 'tunnel_id': 'tunnel_0123456789abcdef0123456789abcdef',
-                                      'credential_id': 'connection-qa-synthetic'}), encoding='utf-8')
+    connection.write_text(json.dumps({
+        'version': 1,
+        'public_url': 'https://qa.tailnet.ts.net',
+        'port': 8787,
+        'credential_id': 'gemini-qa-synthetic',
+    }), encoding='utf-8')
     before = {p.name: sha256(p) for p in (config, connection)}
     marker = target / 'local-files.exe'
     old_digest = sha256(marker)
     code, _, ok, log = run('reinstall', [installer, '--install-to', target, '--no-launch'])
-    backups = [p for p in target.parent.iterdir() if p.name.startswith('Strigov Local MCP backup ')]
+    backups = [p for p in target.parent.iterdir() if p.name.startswith('Gemini Local MCP backup ')]
     backup_ok = len(backups) == 1 and sha256(backups[0] / target.name / 'local-files.exe') == old_digest
     after = {p.name: sha256(p) for p in (config, connection)}
     record('reinstall-keeps-settings-and-backup', ok and backup_ok and before == after
@@ -155,7 +219,7 @@ def main():
         code, out, ok, log = run('reject-busy', [installer, '--install-to', target, '--no-launch'],
                                  expect_ok=False)
         record('reject-busy-unchanged', ok and tree(target) == snapshot and worker.poll() is None
-               and len([p for p in target.parent.iterdir() if p.name.startswith('Strigov Local MCP backup ')]) == 1,
+               and len([p for p in target.parent.iterdir() if p.name.startswith('Gemini Local MCP backup ')]) == 1,
                code, [log])
     finally:
         worker.stdin.close()
@@ -184,10 +248,10 @@ def main():
 
     corrupt = work / 'corrupt'
     shutil.copytree(extracted, corrupt)
-    runtime = corrupt / 'payload' / 'tunnel-client.exe'
-    data = bytearray(runtime.read_bytes())
+    corrupt_bin = corrupt / 'payload' / 'local-files.exe'
+    data = bytearray(corrupt_bin.read_bytes())
     data[-1] ^= 0xFF
-    runtime.write_bytes(bytes(data))
+    corrupt_bin.write_bytes(bytes(data))
     code, _, ok, log = run('reject-corrupt-check', [corrupt / 'local-files-installer.exe', '--check'], expect_ok=False)
     record('reject-corrupt-check', ok, code, [log])
     fresh = work / 'Corrupt Install'
@@ -195,7 +259,7 @@ def main():
                            [corrupt / 'local-files-installer.exe', '--install-to', fresh, '--no-launch'], expect_ok=False)
     record('reject-corrupt-install', ok and not fresh.exists(), code, [log])
     (corrupt / 'payload' / 'extra.dll').write_bytes(b'x')
-    runtime.write_bytes((extracted / 'payload' / 'tunnel-client.exe').read_bytes())
+    corrupt_bin.write_bytes((extracted / 'payload' / 'local-files.exe').read_bytes())
     code, _, ok, log = run('reject-extra-file', [corrupt / 'local-files-installer.exe', '--check'], expect_ok=False)
     record('reject-extra-file', ok, code, [log])
 
@@ -205,12 +269,8 @@ def main():
     record('installed-worker-mcp', ok, code, [log],
            detail='symlink privilege missing (enable Developer Mode)' if 'EPERM' in log.read_text('utf-8', 'replace') else None)
 
-    env = {k: v for k, v in os.environ.items() if k not in ('NATIVE_BINARY', 'NATIVE_WORKER')}
-    env['LOCAL_FILES_TEST_APP'] = str(target)
-    code, out, ok, log = run('packaged-runtime', ['cargo', 'test', '--locked', '--bin', 'local-files',
-                             'packaged_runtime_accepts_generated_profile_without_external_account', '--', '--ignored'],
-                             env=env, timeout=600, cwd=project)
-    record('packaged-runtime-local-health', ok and '1 passed' in out, code, [log])
+    http_ok, http_detail = probe_http_server(exe, config)
+    record('packaged-http-oauth-probe', http_ok, 0 if http_ok else 1, detail=http_detail)
     return finish(attempt, archive, digest, tree(target) if target.exists() else [])
 
 

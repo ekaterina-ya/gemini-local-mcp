@@ -2,9 +2,16 @@
 """Build a credential-free Windows ZIP distribution from an explicit file allowlist."""
 import argparse, hashlib, json, os, pathlib, re, shutil, subprocess, sys, tempfile, zipfile
 
-PRODUCT = 'app.localfiles.desktop'
+PRODUCT = 'app.localfiles.gemini.desktop'
 PLATFORM = 'windows-amd64'
-USER_FILES = {'folders.json', 'connection.json', 'tunnel.json', 'health.url', 'welcome.seen'}
+USER_FILES = {
+    'folders.json',
+    'connection.json',
+    'tunnel.json',
+    'health.url',
+    'welcome.seen',
+    'folders.tray.lock',
+}
 
 
 def sha256(path):
@@ -75,27 +82,20 @@ def main():
     project = pathlib.Path(__file__).resolve().parent.parent
     version = re.search(r'^version = "([^"]+)"', (project / 'Cargo.toml').read_text(encoding='utf-8'), re.M)[1]
     release = pathlib.Path(args.target_dir or project / 'target') / 'release'
-    lock = json.loads((project / 'scripts/tunnel-client.lock.json').read_text(encoding='utf-8'))
-    vendor = project / 'artifacts/vendor' / lock['version'] / PLATFORM
-    runtime = [p for p in (vendor / 'unpacked').rglob('*')
-               if p.is_file() and p.name.lower() in ('tunnel-client.exe', 'tunnel-client-runtime.exe')]
-    if len(runtime) != 1:
-        raise SystemExit('Fetch the official Windows runtime first (expected exactly one tunnel-client executable)')
-    required = [release / 'local-files.exe', release / 'local-files-installer.exe',
-                vendor / 'unpacked/LICENSE', vendor / 'unpacked/NOTICE']
-    assets = [vendor / a['name'] for a in lock['platforms'][PLATFORM] if not a['name'].endswith('.zip')]
-    for file in required + assets:
+    required = [
+        release / 'local-files.exe',
+        release / 'local-files-installer.exe',
+        project / 'LICENSE',
+    ]
+    for file in required:
         if not file.is_file():
             raise SystemExit('Missing build input: ' + str(file))
-    for asset in lock['platforms'][PLATFORM]:
-        if sha256(vendor / asset['name']) != asset['sha256']:
-            raise SystemExit('Pinned runtime digest mismatch: ' + asset['name'])
 
     dist = project / 'dist'
     dist.mkdir(exist_ok=True)
-    name = f'Strigov-Local-MCP-{version}-windows-x64'
+    name = f'Gemini-Local-MCP-{version}-windows-x64'
     archive = dist / (name + '.zip')
-    with tempfile.TemporaryDirectory(prefix='local-files-package-', dir=dist) as temp:
+    with tempfile.TemporaryDirectory(prefix='gemini-local-mcp-package-', dir=dist) as temp:
         stage = pathlib.Path(temp) / name
         payload = stage / 'payload'
         licenses = payload / 'licenses'
@@ -103,11 +103,7 @@ def main():
         shutil.copy2(release / 'local-files-installer.exe', stage / 'local-files-installer.exe')
         shutil.copy2(project / 'docs/distribution-readme-windows.txt', stage / 'Read Me.txt')
         shutil.copy2(release / 'local-files.exe', payload / 'local-files.exe')
-        shutil.copy2(runtime[0], payload / 'tunnel-client.exe')
-        for item in ('LICENSE', 'NOTICE'):
-            shutil.copy2(vendor / 'unpacked' / item, licenses / f'tunnel-client-{item}.txt')
-        for asset in assets:
-            shutil.copy2(asset, licenses / asset.name)
+        shutil.copy2(project / 'LICENSE', licenses / 'LICENSE.txt')
         (licenses / 'Third Party Notices.txt').write_text(third_party_notices(project), encoding='utf-8')
         manifest = build_manifest(payload, version)
         (payload / 'install-manifest.json').write_text(json.dumps(manifest, indent=2) + '\n', encoding='utf-8')
