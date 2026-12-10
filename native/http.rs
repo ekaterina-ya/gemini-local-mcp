@@ -326,11 +326,9 @@ mod tests {
             !html.contains("docs"),
             "Folder names must not leak before auth"
         );
-        assert!(
-            header_value(&head, "content-security-policy")
-                .unwrap()
-                .contains("frame-ancestors 'none'")
-        );
+        let csp = header_value(&head, "content-security-policy").unwrap();
+        assert!(csp.contains("frame-ancestors 'none'"));
+        assert!(csp.contains("form-action 'self' https:"));
 
         // Extract csrf value from HTML
         let marker = "name=\"csrf\" value=\"";

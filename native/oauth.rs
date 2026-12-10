@@ -575,7 +575,7 @@ button{{width:100%;padding:10px;font-size:16px;cursor:pointer}}.err{{color:#b000
     headers.insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(
-            "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'",
+            "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' https:; frame-ancestors 'none'",
         ),
     );
     (status, headers, Html(body)).into_response()
